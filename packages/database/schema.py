@@ -431,6 +431,17 @@ class Story(Base):
         return f"<Story(id={self.id}, title={self.title})>"
 
 
+class StoryLike(Base):
+    """One active Utrinki like per story and anonymous reader."""
+
+    __tablename__ = "story_like"
+
+    story_id: Mapped[int] = mapped_column(
+        ForeignKey("story.id", ondelete="CASCADE"), primary_key=True
+    )
+    reader_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True)
+
+
 class StorySummary(Base):
     """Generated headline and key-point bullets for a story.
 
