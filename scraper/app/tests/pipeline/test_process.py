@@ -22,8 +22,8 @@ STOCK_IMAGE = "https://example.com/stock.jpg"
     [
         (True, True, []),
         (True, False, []),
-        (None, True, []),
-        (None, False, []),
+        (None, True, [ARTICLE_IMAGE, FEED_IMAGE]),
+        (None, False, [STOCK_IMAGE]),
         (False, True, [ARTICLE_IMAGE, FEED_IMAGE]),
         (False, False, [STOCK_IMAGE]),
     ],
