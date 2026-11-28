@@ -497,6 +497,59 @@ class StoryArticle(Base):
         )
 
 
+CLANEK_RESOLUTIONS = ("one_story", "majority", "no_story")
+
+
+class ClanekStoryMap(Base):
+    """Where an old ``/<category>/clanek/<slug>`` page should send readers.
+
+    One row per ``cluster_v2`` row, written by ``scripts.map_clanek_stories``.
+    The web app reads it to 301 legacy cluster pages to ``/zgodba/<story_id>``.
+    ``cluster_id`` has no foreign key, so a later purge of ``cluster_v2`` keeps
+    the decision. ``story_id`` is the story holding most of the cluster's
+    articles; it can point at a story merged since, so readers follow
+    ``story.merged_into_story_id``. ``no_story`` rows send readers to
+    ``category`` instead.
+    """
+
+    __tablename__ = "clanek_story_map"
+
+    cluster_id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=False)
+    slug: Mapped[Optional[str]] = mapped_column(String)
+    story_id: Mapped[Optional[int]] = mapped_column(ForeignKey("story.id", ondelete="SET NULL"))
+    resolution: Mapped[str] = mapped_column(String)
+    cluster_article_count: Mapped[int] = mapped_column(Integer)
+    mapped_article_count: Mapped[int] = mapped_column(Integer)
+    story_count: Mapped[int] = mapped_column(Integer)
+    # Articles of the cluster in story_id; with cluster_article_count it gives
+    # the majority share, so readers can require a minimum.
+    top_story_article_count: Mapped[int] = mapped_column(Integer)
+    # The cluster's own category: the first valid key scanning its articles
+    # newest first, as the web app's clusterOwnCategory picks it.
+    category: Mapped[Optional[str]] = mapped_column(String)
+    newest_article_published_at: Mapped[Optional[datetime]] = mapped_column(
+        DateTime(timezone=True)
+    )
+    decided_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=text("now()"), init=False
+    )
+
+    __table_args__ = (
+        UniqueConstraint("slug", name="uq_clanek_story_map_slug"),
+        CheckConstraint(
+            "resolution IN ('one_story', 'majority', 'no_story')",
+            name="ck_clanek_story_map_resolution",
+        ),
+        Index("ix_clanek_story_map_story_id", "story_id"),
+    )
+
+    def __repr__(self):
+        return (
+            f"<ClanekStoryMap(cluster_id={self.cluster_id}, story_id={self.story_id}, "
+            f"resolution={self.resolution})>"
+        )
+
+
 class SocialPlatform(str, enum.Enum):
     """Enum for social media platforms"""
 
