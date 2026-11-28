@@ -8,6 +8,8 @@ from .assign import PromptArticle, StoryContext
 
 MODEL = "deepseek/deepseek-v4-flash"
 _TIMEOUT_SECONDS = 30
+# Caps a runaway completion. Judge replies measure a tight JSON enum (max 6).
+_MAX_TOKENS = 128
 
 SAME_EVENT = "same_event"
 DEVELOPMENT = "development"
@@ -121,6 +123,7 @@ def _complete(api_key: str, prompt: str) -> str:
         "model": MODEL,
         "messages": [{"role": "user", "content": prompt}],
         "reasoning": {"enabled": False},
+        "max_tokens": _MAX_TOKENS,
         "response_format": {
             "type": "json_schema",
             "json_schema": {
@@ -146,7 +149,10 @@ def _complete(api_key: str, prompt: str) -> str:
     )
     with urllib.request.urlopen(request, timeout=_TIMEOUT_SECONDS) as response:
         payload = json.loads(response.read())
-    content = payload["choices"][0]["message"]["content"]
+    choice = payload["choices"][0]
+    if choice.get("finish_reason") == "length":
+        logger.warning("Story relation judge truncated (finish_reason=length)")
+    content = choice["message"]["content"]
     if not isinstance(content, str):
         raise ValueError(f"expected string content, got {content!r}")
     return parse_relation(content)
