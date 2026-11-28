@@ -90,11 +90,13 @@ async def process(
             articles_embeddings,
             stock_image_urls,
         ):
-            image_urls = (
-                extracted_article.image_urls if extracted_article else []
-            ) + article_metadata.image_urls
-            if not image_urls and stock_image_url:
-                image_urls = [stock_image_url]
+            image_urls = []
+            if not article_analysis.mentions_minors:
+                image_urls = (
+                    extracted_article.image_urls if extracted_article else []
+                ) + article_metadata.image_urls
+                if not image_urls and stock_image_url:
+                    image_urls = [stock_image_url]
 
             article = Article(
                 url=article_metadata.link,

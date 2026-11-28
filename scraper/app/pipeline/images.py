@@ -44,8 +44,7 @@ async def search_stock_images(
         metadata_imgs = article_metadata.image_urls or []
         has_images = len(extracted_imgs) > 0 or len(metadata_imgs) > 0
 
-        # Search only if no images exist
-        if not has_images:
+        if not has_images and not analysis.mentions_minors:
             tasks.append(search_pexels_image(analysis.stock_image_search))
         else:
             tasks.append(asyncio.sleep(0, result=None))
