@@ -75,6 +75,8 @@ def non_negative_int(value: str) -> int:
 class ClanekKeys:
     ids: frozenset[int]
     slugs: frozenset[str]
+    # Non-blank lines that are not a clanek URL or key (e.g. "/", "/zgodba/1").
+    skipped: int = field(default=0, compare=False)
 
     def __len__(self) -> int:
         return len(self.ids) + len(self.slugs)
@@ -114,15 +116,18 @@ def parse_keys(lines: Iterable[str]) -> ClanekKeys:
     values = _url_values(list(lines))
     ids: set[int] = set()
     slugs: set[str] = set()
+    skipped = 0
     for value in values:
         key = clanek_key(value)
         if key is None:
+            if value.strip() and not value.strip().startswith("#"):
+                skipped += 1
             continue
         if _CLUSTER_ID.match(key) and int(key) <= INT4_MAX:
             ids.add(int(key))
         else:
             slugs.add(key)
-    return ClanekKeys(frozenset(ids), frozenset(slugs))
+    return ClanekKeys(frozenset(ids), frozenset(slugs), skipped)
 
 
 def resolution_for(story_count: int) -> str:
@@ -426,7 +431,12 @@ def main(argv: list[str] | None = None, *, sessions=None) -> int:
     keys = None
     if args.keys_file is not None:
         keys = parse_keys(args.keys_file.read_text(encoding="utf-8-sig").splitlines(keepends=True))
-        logger.info("%d keys from %s", len(keys), args.keys_file)
+        logger.info(
+            "%d keys from %s (%d lines skipped: not a clanek URL)",
+            len(keys),
+            args.keys_file,
+            keys.skipped,
+        )
         if not keys:
             logger.error("no clanek keys found in %s", args.keys_file)
             return 2

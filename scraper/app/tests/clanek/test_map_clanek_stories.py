@@ -64,6 +64,7 @@ def test_parse_keys_reads_a_search_console_csv():
     assert keys.slugs == {"napad-2026-09-14-05-26-4"}
     assert keys.ids == {5}
     assert len(keys) == 2
+    assert keys.skipped == 1  # the home page row
 
 
 @pytest.mark.parametrize(
