@@ -42,12 +42,14 @@ async def test_sta_articles_use_rss_description_and_no_page_content():
     structured = MagicMock()
     structured.abatch = AsyncMock(return_value=[analysis])
     model = MagicMock()
+    model.bind.return_value = model
     model.with_structured_output.return_value = structured
     metadata.published_at = datetime(2026, 10, 29, tzinfo=timezone.utc)
 
     results = await analyze_articles([metadata], [extracted], model)
 
     assert results == [analysis]
+    model.bind.assert_called_once_with(max_tokens=1000)
     prompt = structured.abatch.await_args.kwargs["inputs"][0]
     assert "Summary: Vlada je potrdila predlog zakona o davkih." in prompt
     assert "Content:" not in prompt

@@ -131,3 +131,40 @@ def test_other_http_error_does_not_use_fallback(monkeypatch: pytest.MonkeyPatch)
     with pytest.raises(urllib.error.HTTPError):
         same_happening(PromptArticle("t", None), _STORY)
     assert calls == ["Bearer primary"]
+
+
+def test_sends_max_tokens(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("OPENROUTER_API_KEY", "primary")
+    bodies: list[dict] = []
+
+    def urlopen(request: urllib.request.Request, timeout: float = 0) -> object:
+        bodies.append(json.loads(request.data.decode()))
+        return _reply("same_event")
+
+    monkeypatch.setattr(urllib.request, "urlopen", urlopen)
+
+    assert same_happening(PromptArticle("t", "s"), _STORY) is True
+    assert bodies[0]["max_tokens"] == 128
+
+
+def test_length_finish_reason_is_logged_and_truncated_json_raises(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setenv("OPENROUTER_API_KEY", "primary")
+
+    def urlopen(request: urllib.request.Request, timeout: float = 0) -> object:
+        payload = {
+            "choices": [
+                {
+                    "finish_reason": "length",
+                    "message": {"content": '{"relation": "same'},
+                }
+            ]
+        }
+        return io.BytesIO(json.dumps(payload).encode())
+
+    monkeypatch.setattr(urllib.request, "urlopen", urlopen)
+
+    with caplog.at_level("WARNING"), pytest.raises(json.JSONDecodeError):
+        same_happening(PromptArticle("t", "s"), _STORY)
+    assert "finish_reason=length" in caplog.text

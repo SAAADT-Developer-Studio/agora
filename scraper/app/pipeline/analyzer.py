@@ -7,6 +7,9 @@ from app.providers.news_provider import ExtractedArticle, ArticleMetadata
 from app.utils.llm_errors import log_llm_exceptions
 from app import config
 
+# Caps a runaway completion. Measured successful replies: p50 176, p99 247, max 384.
+MAX_TOKENS = 1000
+
 
 class ArticleAnalysis(BaseModel):
     """Structured output for article analysis by LLM."""
@@ -35,7 +38,7 @@ async def analyze_articles(
     extracted_articles: list[ExtractedArticle | None],
     base_model: BaseChatModel,
 ) -> list[ArticleAnalysis | None]:
-    model = base_model.with_structured_output(ArticleAnalysis)
+    model = base_model.bind(max_tokens=MAX_TOKENS).with_structured_output(ArticleAnalysis)
 
     inputs: list[LanguageModelInput] = []
     for article_metadata, extracted_article in zip(article_metadatas, extracted_articles):
