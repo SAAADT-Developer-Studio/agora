@@ -91,14 +91,27 @@ def clanek_key(text: str) -> str | None:
     return text if "/" not in text else None
 
 
+# Header names of the URL column: our exports say "url", Search Console's
+# Pages export "Top pages" (or "Page" in older reports).
+_URL_COLUMNS = {"url", "top pages", "page", "pages"}
+
+
+def _url_values(lines: list[str]) -> list[str]:
+    """The URL column of a CSV, or the lines themselves when there is no CSV header."""
+    rows = list(csv.reader(io.StringIO("".join(lines))))
+    if not rows:
+        return []
+    header = [cell.strip().lstrip("\ufeff").strip().lower() for cell in rows[0]]
+    column = next((i for i, name in enumerate(header) if name in _URL_COLUMNS), None)
+    if column is not None:
+        return [row[column] for row in rows[1:] if len(row) > column]
+    # No header: one key per line, but tolerate trailing CSV columns.
+    return [row[0] for row in rows if row]
+
+
 def parse_keys(lines: Iterable[str]) -> ClanekKeys:
-    """Cluster ids and slugs from URLs, bare keys, or a CSV with a ``url`` column."""
-    lines = list(lines)
-    first = lines[0] if lines else ""
-    if "," in first and "url" in [c.strip().lower() for c in first.split(",")]:
-        values = [row.get("url", "") or "" for row in csv.DictReader(io.StringIO("".join(lines)))]
-    else:
-        values = lines
+    """Cluster ids and slugs from URLs, bare keys, or a CSV with a URL column."""
+    values = _url_values(list(lines))
     ids: set[int] = set()
     slugs: set[str] = set()
     for value in values:
@@ -135,11 +148,10 @@ class Summary:
         return sum(self.resolutions.values())
 
     def lines(self, *, dry_run: bool) -> list[str]:
-        verb = "would write" if dry_run else "written"
         out = [f"clusters decided: {self.decided}"]
         out += [f"  {name}: {count}" for name, count in self.resolutions.items()]
         if not dry_run:
-            out.append(f"{verb}: {self.written}, unchanged: {self.unchanged}")
+            out.append(f"written (new or changed): {self.written}, unchanged: {self.unchanged}")
         out.append(f"skipped, newest article too recent: {self.unsettled}")
         if self.keys_not_found:
             out.append(f"keys with no cluster_v2 row: {self.keys_not_found}")
@@ -268,14 +280,19 @@ def next_cluster_ids(session, after: int, size: int) -> list[int]:
     )
 
 
-def keyed_cluster_ids(session, keys: ClanekKeys) -> list[int]:
+def keyed_cluster_ids(session, keys: ClanekKeys) -> tuple[list[int], int]:
+    """Cluster ids for the keys, and how many keys matched no cluster_v2 row."""
     from sqlalchemy import text
 
     rows = session.execute(
-        text("SELECT id FROM cluster_v2 WHERE id = ANY(:ids) OR slug = ANY(:slugs) ORDER BY id"),
+        text("SELECT id, slug FROM cluster_v2 WHERE id = ANY(:ids) OR slug = ANY(:slugs)"),
         {"ids": sorted(keys.ids), "slugs": sorted(keys.slugs)},
-    ).scalars()
-    return list(rows)
+    ).all()
+    found_ids = {row.id for row in rows}
+    found_slugs = {row.slug for row in rows if row.slug is not None}
+    # Counted per key: the id URL and the slug URL of one cluster are two keys.
+    missing = len(keys.ids - found_ids) + len(keys.slugs - found_slugs)
+    return sorted(found_ids), missing
 
 
 def chunks(values: list[int], size: int, limit: int | None) -> Iterator[list[int]]:
@@ -320,8 +337,8 @@ def run(
     keyed: Iterator[list[int]] | None = None
     if keys is not None:
         with session_factory() as session:
-            ids = keyed_cluster_ids(session, keys)
-        summary.keys_not_found = max(len(keys) - len(ids), 0)
+            session.execute(text(f"SET LOCAL statement_timeout = '{STATEMENT_TIMEOUT}'"))
+            ids, summary.keys_not_found = keyed_cluster_ids(session, keys)
         keyed = chunks(ids, batch_size, limit)
 
     after, seen, number = 0, 0, 0
@@ -408,7 +425,7 @@ def main(argv: list[str] | None = None, *, sessions=None) -> int:
 
     keys = None
     if args.keys_file is not None:
-        keys = parse_keys(args.keys_file.read_text(encoding="utf-8").splitlines(keepends=True))
+        keys = parse_keys(args.keys_file.read_text(encoding="utf-8-sig").splitlines(keepends=True))
         logger.info("%d keys from %s", len(keys), args.keys_file)
         if not keys:
             logger.error("no clanek keys found in %s", args.keys_file)

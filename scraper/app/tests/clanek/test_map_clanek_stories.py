@@ -91,3 +91,17 @@ def test_defaults():
 
 def test_category_keys_match_the_scraper_config():
     assert set(CATEGORY_KEYS) == {category.key for category in CATEGORIES}
+
+
+@pytest.mark.parametrize(
+    "header",
+    ["﻿url,clicks\n", "Top pages,Clicks,Impressions,CTR,Position\n", '"URL","Clicks"\n'],
+)
+def test_parse_keys_finds_the_url_column(header):
+    keys = parse_keys([header, "https://vidik.si/sport/clanek/foo-2026-10-01-10-00-1,12,40\n"])
+    assert keys.slugs == {"foo-2026-10-01-10-00-1"}
+
+
+def test_parse_keys_without_header_ignores_trailing_columns():
+    keys = parse_keys(["https://vidik.si/sport/clanek/foo-2026-10-01-10-00-1,12,40\n", "7\n"])
+    assert keys == ClanekKeys(ids=frozenset({7}), slugs=frozenset({"foo-2026-10-01-10-00-1"}))

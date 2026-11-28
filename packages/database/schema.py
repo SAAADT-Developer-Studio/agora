@@ -509,7 +509,9 @@ class ClanekStoryMap(Base):
     the decision. ``story_id`` is the story holding most of the cluster's
     articles; it can point at a story merged since, so readers follow
     ``story.merged_into_story_id``. ``no_story`` rows send readers to
-    ``category`` instead.
+    ``category`` instead. Nothing deletes stories today; if one is, its rows
+    keep their resolution with a NULL ``story_id``, so readers must treat a
+    NULL ``story_id`` as ``no_story`` until the script runs again.
     """
 
     __tablename__ = "clanek_story_map"

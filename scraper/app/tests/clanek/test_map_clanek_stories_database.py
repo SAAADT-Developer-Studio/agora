@@ -217,8 +217,10 @@ def test_keys_and_limit(engine):
     for cluster_id in (1, 2, 3, 4):
         seed.cluster(cluster_id, [seed.article()], slug=f"slug-{cluster_id}")
 
+    # Cluster 2 by id and by slug: two keys, both found.
     summary = map_all(
-        engine, keys=ClanekKeys(ids=frozenset({2}), slugs=frozenset({"slug-4", "gone"}))
+        engine,
+        keys=ClanekKeys(ids=frozenset({2}), slugs=frozenset({"slug-2", "slug-4", "gone"})),
     )
     assert set(mapped(engine)) == {2, 4}
     assert summary.keys_not_found == 1
