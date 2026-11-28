@@ -31,6 +31,14 @@ class ArticleAnalysis(BaseModel):
             "fully visible, or just urges you to subscribe."
         )
     )
+    mentions_minors: bool | None = Field(
+        default=None,
+        strict=True,
+        description=(
+            "Whether the article discusses anyone under 18, including unnamed minors. "
+            "Use null if the available text is too sparse to tell."
+        ),
+    )
 
 
 async def analyze_articles(
@@ -61,6 +69,9 @@ async def analyze_articles(
             "Rank superflous content, like the horoscopes lower, and more important content, like controversial politics, crime, economics or local news higher.\n"
             f"{", ".join(category.key for category in config.CATEGORIES)} \n"
             f"Use only the provided categories, do not make up new ones.\n"
+            "Set mentions_minors to true if the article discusses anyone under 18, including "
+            "unnamed people and groups such as schoolchildren. Set it to true when the text "
+            "reasonably suggests someone may be under 18.\n"
             f"Title: {article_metadata.title}\n"
             f"Published at: {article_metadata.published_at}\n"
             f"{summary}\n"

@@ -38,6 +38,7 @@ async def test_sta_articles_use_rss_description_and_no_page_content():
         categories=["politika"],
         stock_image_search="parliament",
         is_paywalled=False,
+        mentions_minors=False,
     )
     structured = MagicMock()
     structured.abatch = AsyncMock(return_value=[analysis])
