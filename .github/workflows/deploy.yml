@@ -114,6 +114,9 @@ jobs:
           OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
           PEXELS_API_KEY: ${{ secrets.PEXELS_API_KEY }}
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          # Unset in repo variables, so Ansible writes false. Set the variable
+          # LEGACY_CLUSTERING_ENABLED=true to turn the old cluster_v2 pass back on.
+          LEGACY_CLUSTERING_ENABLED: ${{ vars.LEGACY_CLUSTERING_ENABLED }}
           GRAFANA_LOKI_URL: ${{ secrets.GRAFANA_LOKI_URL }}
           GRAFANA_LOKI_USERNAME: ${{ secrets.GRAFANA_LOKI_USERNAME }}
           GRAFANA_PROMETHEUS_URL: ${{ secrets.GRAFANA_PROMETHEUS_URL }}

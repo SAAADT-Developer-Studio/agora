@@ -19,6 +19,10 @@
       OPENAI_API_KEY: "{{ lookup('env', 'OPENAI_API_KEY') }}"
       DATABASE_URL: "{{ lookup('env', 'DATABASE_URL') }}"
       PEXELS_API_KEY: "{{ lookup('env', 'PEXELS_API_KEY') }}"
+      # Old cluster_v2 pass. Unset or blank stays false in the server .env.
+      # Set the GitHub Actions variable LEGACY_CLUSTERING_ENABLED=true and
+      # redeploy to turn it back on. The clusterer service does not read it.
+      LEGACY_CLUSTERING_ENABLED: "{{ lookup('env', 'LEGACY_CLUSTERING_ENABLED') | default('false', true) }}"
       # Grafana Alloy configuration
       GRAFANA_LOKI_URL: "{{ lookup('env', 'GRAFANA_LOKI_URL') }}"
       GRAFANA_LOKI_USERNAME: "{{ lookup('env', 'GRAFANA_LOKI_USERNAME') }}"
