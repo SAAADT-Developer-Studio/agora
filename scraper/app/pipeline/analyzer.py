@@ -31,9 +31,13 @@ class ArticleAnalysis(BaseModel):
             "fully visible, or just urges you to subscribe."
         )
     )
-    mentions_minors: bool = Field(
+    mentions_minors: bool | None = Field(
+        default=None,
         strict=True,
-        description="Whether the article discusses anyone under 18, including unnamed minors.",
+        description=(
+            "Whether the article discusses anyone under 18, including unnamed minors. "
+            "Use null if the available text is too sparse to tell."
+        ),
     )
 
 

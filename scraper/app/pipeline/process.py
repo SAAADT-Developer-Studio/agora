@@ -91,7 +91,7 @@ async def process(
             stock_image_urls,
         ):
             image_urls = []
-            if not article_analysis.mentions_minors:
+            if article_analysis.mentions_minors is False:
                 image_urls = (
                     extracted_article.image_urls if extracted_article else []
                 ) + article_metadata.image_urls

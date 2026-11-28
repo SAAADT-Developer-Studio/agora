@@ -22,6 +22,8 @@ STOCK_IMAGE = "https://example.com/stock.jpg"
     [
         (True, True, []),
         (True, False, []),
+        (None, True, []),
+        (None, False, []),
         (False, True, [ARTICLE_IMAGE, FEED_IMAGE]),
         (False, False, [STOCK_IMAGE]),
     ],
@@ -42,14 +44,16 @@ async def test_process_article_images(
         content=title,
         image_urls=[ARTICLE_IMAGE] if has_publisher_images else [],
     )
-    analysis = ArticleAnalysis(
+    analysis_fields = dict(
         summary=title,
         rank=5,
         categories=["lokalno"],
         stock_image_search="local news",
         is_paywalled=False,
-        mentions_minors=mentions_minors,
     )
+    if mentions_minors is not None:
+        analysis_fields["mentions_minors"] = mentions_minors
+    analysis = ArticleAnalysis.model_validate(analysis_fields)
     model = Mock()
     structured = model.bind.return_value.with_structured_output.return_value
     structured.abatch = AsyncMock(return_value=[analysis])
