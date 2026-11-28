@@ -88,6 +88,10 @@ def test_defaults():
     assert args.keys_file is None
     assert args.limit is None
     assert args.settle_days == 3
+    assert args.pause == 0.0
+    assert parse_args(["--pause", "0.2"]).pause == 0.2
+    with pytest.raises(SystemExit):
+        parse_args(["--pause", "-1"])
 
 
 def test_category_keys_match_the_scraper_config():

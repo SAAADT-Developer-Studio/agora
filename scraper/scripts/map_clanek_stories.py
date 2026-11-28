@@ -18,7 +18,9 @@ Scope:
   --keys-file F    only the URLs / slugs / ids in F (one per line, or a CSV
                    with a ``url`` column, e.g. a Search Console export)
 
-``--dry-run`` reads and reports the same summary without writing.
+``--dry-run`` reads and reports the same summary without writing. ``--pause``
+waits between batches; on the 1-vCPU production database a full run (about
+7M clusters) is best done at night with a short pause, e.g. ``--pause 0.2``.
 """
 
 import argparse
@@ -30,6 +32,7 @@ import logging
 from pathlib import Path
 import re
 import sys
+import time
 from typing import Iterable, Iterator
 from urllib.parse import unquote, urlparse
 
@@ -61,6 +64,13 @@ def batch_size(value: str) -> int:
     number = positive_int(value)
     if number > MAX_BATCH_SIZE:
         raise argparse.ArgumentTypeError(f"must be at most {MAX_BATCH_SIZE}")
+    return number
+
+
+def non_negative_float(value: str) -> float:
+    number = float(value)
+    if number < 0:
+        raise argparse.ArgumentTypeError("must be zero or more")
     return number
 
 
@@ -332,6 +342,7 @@ def run(
     settle_days: int,
     dry_run: bool,
     now: datetime | None = None,
+    pause: float = 0.0,
 ) -> Summary:
     from sqlalchemy import text
 
@@ -383,6 +394,9 @@ def run(
             len(decided),
             unsettled,
         )
+        if pause:
+            # The database has one vCPU shared with the scraper and the site.
+            time.sleep(pause)
     return summary
 
 
@@ -408,6 +422,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         type=non_negative_int,
         default=DEFAULT_SETTLE_DAYS,
         help="skip clusters with an article newer than this (default %(default)s)",
+    )
+    parser.add_argument(
+        "--pause",
+        type=non_negative_float,
+        default=0.0,
+        help="seconds to wait between batches, to leave the database room (default 0)",
     )
     return parser.parse_args(argv)
 
@@ -448,6 +468,7 @@ def main(argv: list[str] | None = None, *, sessions=None) -> int:
         limit=args.limit,
         settle_days=args.settle_days,
         dry_run=args.dry_run,
+        pause=args.pause,
     )
     for line in summary.lines(dry_run=args.dry_run):
         logger.info(line)
