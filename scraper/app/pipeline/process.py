@@ -19,6 +19,7 @@ from app.providers.news_provider import ExtractedArticle, ArticleMetadata, NewsP
 from app.providers.providers import PROVIDERS
 from database.schema import Article
 from database.unit_of_work import database_session
+from app import config
 from app.services import ArticleService
 from app.utils.concurrency import run_concurrently_with_limit
 from app.clusterer.run_clustering import run_clustering
@@ -123,7 +124,10 @@ async def process(
         uow.commit()
         uow.session.flush()
 
-        await run_clustering(uow, analysis_model)
+        if config.LEGACY_CLUSTERING_ENABLED:
+            await run_clustering(uow, analysis_model)
+        else:
+            logging.info("legacy clustering disabled")
 
         end_time = time.perf_counter()
         logging.info(

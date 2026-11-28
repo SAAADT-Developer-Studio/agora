@@ -10,6 +10,8 @@ services:
       OPENAI_API_KEY: ${OPENAI_API_KEY}
       DATABASE_URL: ${DATABASE_URL}
       PEXELS_API_KEY: ${PEXELS_API_KEY}
+      # Old cluster_v2 pass. Unset stays off. The clusterer service ignores this.
+      LEGACY_CLUSTERING_ENABLED: ${LEGACY_CLUSTERING_ENABLED:-false}
 
   clusterer:
     image: ${DOCKER_HUB_USERNAME}/vidik-clusterer:${DOCKER_IMAGE_TAG:-latest}
