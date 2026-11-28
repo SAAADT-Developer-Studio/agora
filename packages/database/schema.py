@@ -12,6 +12,7 @@ from sqlalchemy import (
     CheckConstraint,
     Enum,
     Index,
+    Text,
     text,
 )
 from sqlalchemy.dialects.postgresql import ARRAY, JSONB
@@ -605,6 +606,41 @@ class ArticleSocialPost(Base):
 
     def __repr__(self):
         return f"<ArticleSocialPost(id={self.id}, article_id={self.article_id}, social_post_id={self.social_post_id})>"
+
+
+FEEDBACK_KINDS = ("idea", "issue", "rating", "other")
+
+
+class Feedback(Base):
+    """A message a reader sent through the form on vidik.si/kontakt.
+
+    Written only by the web app. ``user_id`` is the reader's anonymous browser
+    id (the one votes carry), with no foreign key: there is no user table.
+    ``page_path`` is the same-site page the reader came from, when known.
+    """
+
+    __tablename__ = "feedback"
+
+    id: Mapped[int] = mapped_column(primary_key=True, init=False)
+    kind: Mapped[str] = mapped_column(String)
+    message: Mapped[str] = mapped_column(Text)
+    email: Mapped[Optional[str]] = mapped_column(String, default=None)
+    page_path: Mapped[Optional[str]] = mapped_column(String, default=None)
+    user_id: Mapped[Optional[uuid.UUID]] = mapped_column(UUID(as_uuid=True), default=None)
+    user_agent: Mapped[Optional[str]] = mapped_column(String, default=None)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=text("now()"), init=False
+    )
+
+    __table_args__ = (
+        CheckConstraint(
+            "kind IN ('idea', 'issue', 'rating', 'other')",
+            name="ck_feedback_kind",
+        ),
+    )
+
+    def __repr__(self):
+        return f"<Feedback(id={self.id}, kind={self.kind})>"
 
 
 _database_url = os.getenv("DATABASE_URL")
