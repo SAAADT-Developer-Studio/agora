@@ -18,18 +18,19 @@ STOCK_IMAGE = "https://example.com/stock.jpg"
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("mentions_minors", "has_publisher_images", "expected_images"),
+    ("mentions_minors", "has_publisher_images", "pexels_result", "expected_images"),
     [
-        (True, True, []),
-        (True, False, []),
-        (None, True, [ARTICLE_IMAGE, FEED_IMAGE]),
-        (None, False, [STOCK_IMAGE]),
-        (False, True, [ARTICLE_IMAGE, FEED_IMAGE]),
-        (False, False, [STOCK_IMAGE]),
+        (True, True, STOCK_IMAGE, [STOCK_IMAGE]),
+        (True, False, STOCK_IMAGE, [STOCK_IMAGE]),
+        (True, True, None, []),
+        (None, True, STOCK_IMAGE, [ARTICLE_IMAGE, FEED_IMAGE]),
+        (None, False, STOCK_IMAGE, [STOCK_IMAGE]),
+        (False, True, STOCK_IMAGE, [ARTICLE_IMAGE, FEED_IMAGE]),
+        (False, False, STOCK_IMAGE, [STOCK_IMAGE]),
     ],
 )
 async def test_process_article_images(
-    monkeypatch, mentions_minors, has_publisher_images, expected_images
+    monkeypatch, mentions_minors, has_publisher_images, pexels_result, expected_images
 ):
     title = "Tekmovanje osnovnošolcev" if mentions_minors else "Seja občinskega sveta"
     metadata = ArticleMetadata(
@@ -60,7 +61,7 @@ async def test_process_article_images(
     embeddings = Mock(aembed_documents=AsyncMock(return_value=[[0.1]]))
     uow = Mock()
     uow.articles.get_by_urls.return_value = set()
-    search_pexels = AsyncMock(return_value=STOCK_IMAGE)
+    search_pexels = AsyncMock(return_value=pexels_result)
 
     monkeypatch.setattr(process_module, "database_session", lambda: nullcontext(uow))
     monkeypatch.setattr(process_module, "discover_articles", AsyncMock(return_value=[metadata]))
@@ -74,4 +75,7 @@ async def test_process_article_images(
     [article] = uow.articles.bulk_create.call_args.args[0]
     assert article.image_urls == expected_images
     assert article.summary == analysis.summary
-    assert search_pexels.await_count == int(STOCK_IMAGE in expected_images)
+    if mentions_minors is True or not has_publisher_images:
+        search_pexels.assert_awaited_once_with(analysis.stock_image_search)
+    else:
+        search_pexels.assert_not_awaited()

@@ -22,7 +22,8 @@ class ArticleAnalysis(BaseModel):
     stock_image_search: str = Field(
         description="A short, general concept in English suitable for finding a relevant "
         "stock image. Avoid specific people, places, brands, or details. "
-        "Example: 'business meeting', 'summer landscape', 'voting'."
+        "Example: 'business meeting', 'summer landscape', 'voting'. "
+        "For articles about minors, choose an object or an empty setting such as 'empty classroom'."
     )
     is_paywalled: bool = Field(
         description=(

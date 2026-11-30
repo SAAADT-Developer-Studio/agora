@@ -96,8 +96,8 @@ async def process(
                 image_urls = (
                     extracted_article.image_urls if extracted_article else []
                 ) + article_metadata.image_urls
-                if not image_urls and stock_image_url:
-                    image_urls = [stock_image_url]
+            if not image_urls and stock_image_url:
+                image_urls = [stock_image_url]
 
             article = Article(
                 url=article_metadata.link,
