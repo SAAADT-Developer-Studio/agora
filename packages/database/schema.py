@@ -104,7 +104,10 @@ class Article(Base):
             "ix_article_embedding_hnsw",
             text("(embedding::halfvec(768)) halfvec_cosine_ops"),
             postgresql_using="hnsw",
-            postgresql_where=text("published_at >= '2026-09-01 00:00:00+00'::timestamp with time zone"),
+            postgresql_where=text(
+                "published_at >= '2026-09-01 00:00:00+00'::timestamp with time zone "
+                "AND array_length(embedding, 1) = 768"
+            ),
         ),
     )
 

@@ -44,7 +44,8 @@ def upgrade() -> None:
         op.execute(
             "CREATE INDEX CONCURRENTLY IF NOT EXISTS ix_article_embedding_hnsw ON article "
             "USING hnsw ((embedding::halfvec(768)) halfvec_cosine_ops) "
-            "WHERE published_at >= '2026-09-01'"
+            # A wrong-length embedding would make the scraper's insert fail.
+            "WHERE published_at >= '2026-09-01' AND array_length(embedding, 1) = 768"
         )
         op.execute("RESET maintenance_work_mem")
         op.execute("RESET max_parallel_maintenance_workers")
