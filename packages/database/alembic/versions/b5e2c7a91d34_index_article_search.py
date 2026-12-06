@@ -1,0 +1,53 @@
+"""Index articles for the web app's hybrid search (/iskanje).
+
+Revision ID: b5e2c7a91d34
+Revises: 4e18b1c9276a
+
+Expression indexes only, no new columns. The web app's queries repeat these
+exact expressions (agora-web-app app/lib/services/search.ts); change both
+together or the planner falls back to scanning every article.
+
+- ix_article_search_tsv: GIN full-text over title + summary, 'simple' config
+  (Postgres has no Slovenian stemmer; the app prefix-matches word stems).
+- ix_article_embedding_hnsw: HNSW cosine over the embedding as halfvec.
+
+Both are partial on articles since stories started (2026-09): search only
+returns story members. Whole-table, a common word matched ~150k rows (80s),
+and the HNSW build outgrew the host's shared memory.
+
+CREATE INDEX CONCURRENTLY cannot run inside Alembic's transaction. A failed
+concurrent build leaves an invalid index: drop it by hand and re-run.
+"""
+
+from alembic import op
+
+revision = "b5e2c7a91d34"
+down_revision = "4e18b1c9276a"
+branch_labels = None
+depends_on = None
+
+
+def upgrade() -> None:
+    op.execute("CREATE EXTENSION IF NOT EXISTS vector")
+    with op.get_context().autocommit_block():
+        op.execute(
+            "CREATE INDEX CONCURRENTLY IF NOT EXISTS ix_article_search_tsv ON article "
+            "USING gin (to_tsvector('simple'::regconfig, title::text || ' ' || coalesce(summary, '')::text)) "
+            "WHERE published_at >= '2026-09-01'"
+        )
+        # Serial build: a parallel HNSW build allocates its graph in /dev/shm.
+        op.execute("SET max_parallel_maintenance_workers = 0")
+        op.execute("SET maintenance_work_mem = '256MB'")
+        op.execute(
+            "CREATE INDEX CONCURRENTLY IF NOT EXISTS ix_article_embedding_hnsw ON article "
+            "USING hnsw ((embedding::halfvec(768)) halfvec_cosine_ops) "
+            "WHERE published_at >= '2026-09-01'"
+        )
+        op.execute("RESET maintenance_work_mem")
+        op.execute("RESET max_parallel_maintenance_workers")
+
+
+def downgrade() -> None:
+    with op.get_context().autocommit_block():
+        op.execute("DROP INDEX CONCURRENTLY IF EXISTS ix_article_embedding_hnsw")
+        op.execute("DROP INDEX CONCURRENTLY IF EXISTS ix_article_search_tsv")
