@@ -25,8 +25,8 @@ def _parameter_bytes(config: RankingConfig) -> bytes:
     return dumps(payload, ensure_ascii=False, separators=(",", ":")).encode()
 
 
-# Exact recommended-v4 object. Whole numbers are ints here; the models store floats.
-RECOMMENDED_V4_PARAMETERS = {
+# Exact recommended-v5 object. Whole numbers are ints here; the models store floats.
+RECOMMENDED_V5_PARAMETERS = {
     "article_contribution": {
         "authority_weight": 0.25, "originality_weight": 0.2, "novelty_weight": 0.3,
         "quality_weight": 0.15, "source_weight": 0.1, "freshness_half_life_hours": 24,
@@ -55,7 +55,7 @@ RECOMMENDED_V4_PARAMETERS = {
             "zdravje": 48, "okolje": 48, "lokalno": 24, "tehnologija-znanost": 72,
         },
         "minimum_novelty": 0.5, "minimum_new_text_fraction": 0.2,
-        "refresh_fraction": 0.3, "max_age_grace_hours": 120, "max_age_half_life_hours": 24,
+        "refresh_fraction": 0.3, "max_age_grace_hours": None, "max_age_half_life_hours": 24,
     },
     "momentum": {
         "window_hours": 6, "new_publisher_weight": 0.5, "publisher_repeat_credit": 0.15,
@@ -98,22 +98,21 @@ def _leaf_diffs(left, right, prefix=""):
     return []
 
 
-def test_committed_yaml_is_recommended_v4_and_round_trips():
+def test_committed_yaml_is_recommended_v5_and_round_trips():
     path = packaged_ranking_config_path()
     raw = yaml.safe_load(path.read_text(encoding="utf-8"))
     expected = resolve_ranking_config(RankingConfig(
-        version="recommended-v4", parameters=RECOMMENDED_V4_PARAMETERS,
+        version="recommended-v5", parameters=RECOMMENDED_V5_PARAMETERS,
     ))
-    assert raw["version"] == "recommended-v4"
+    assert raw["version"] == "recommended-v5"
     loaded = load_ranking_config_file(path)
-    assert loaded.version == "recommended-v4"
+    assert loaded.version == "recommended-v5"
     assert loaded.model_dump(mode="json") == expected.model_dump(mode="json")
     # Every parameter is written in the file. Loading does not fill a different value.
     assert raw["parameters"] == loaded.parameters
     defaults = resolve_ranking_config(RankingConfig(version=DEFAULT_CONFIG_VERSION))
     assert _leaf_diffs(defaults.parameters, loaded.parameters) == [
         "freshness.category_half_lives_hours.kultura",
-        "freshness.max_age_grace_hours",
         "freshness.refresh_fraction",
         "ranking.article_contribution_weight",
         "ranking.coverage_weight",
@@ -297,15 +296,15 @@ def test_main_defaults_to_the_packaged_yaml(monkeypatch, caplog):
     packaged = load_ranking_config_file(packaged_ranking_config_path())
     assert seen["args"].config == packaged_ranking_config_path()
     assert seen["config"].model_dump_json() == packaged.model_dump_json()
-    assert seen["config"].version == "recommended-v4"
+    assert seen["config"].version == "recommended-v5"
     assert seen["config"].parameters["ranking"]["coverage_weight"] == 2.0
     assert seen["config"].parameters["ranking"]["momentum_weight"] == 0.75
     assert seen["config"].parameters["ranking"]["semantic_importance_weight"] == 2.0
     assert seen["config"].parameters["freshness"]["category_half_lives_hours"]["kultura"] == 24.0
     assert seen["config"].parameters["freshness"]["refresh_fraction"] == 0.3
-    assert seen["config"].parameters["freshness"]["max_age_grace_hours"] == 120.0
+    assert seen["config"].parameters["freshness"]["max_age_grace_hours"] is None
     assert "Loaded ranking config" in caplog.text
-    assert "recommended-v4" in caplog.text
+    assert "recommended-v5" in caplog.text
     assert "Falling back" not in caplog.text
 
 

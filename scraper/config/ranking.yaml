@@ -1,11 +1,11 @@
 # Story ranking settings for the observation job (scripts.rank_clusters).
 # This file is the source of truth. The job reads it on every run.
-# Shape: {version, parameters}. version recommended-v4 is the deployed policy.
+# Shape: {version, parameters}. version recommended-v5 is the deployed policy.
 # A missing file is logged and the job falls back to hardcoded Python defaults.
 # An invalid file fails the run. See config/README.md.
 # vidik-backoffice PRs should edit only this file.
 
-version: recommended-v4
+version: recommended-v5
 
 parameters:
   # Per-article contribution weights, caps, and unknown-value fallbacks.
@@ -72,9 +72,10 @@ parameters:
     # recommended-v4: a development on an older story wins back only 30% of the
     # freshness it lost, instead of restarting the clock (Python default is 1).
     refresh_fraction: 0.3
-    # recommended-v4: after 5 days, freshness is capped by a 24-hour decay from
-    # the story's first report, whatever its updates (Python default is off).
-    max_age_grace_hours: 120.0
+    # recommended-v5: the story-age cap is off (null), as in the Python default.
+    # recommended-v4 capped stories after 120h, which buried long-running stories
+    # with heavy current coverage (e.g. a 16-day referendum story on voting day).
+    max_age_grace_hours: null
     max_age_half_life_hours: 24.0
 
   # Rate of new independent coverage across adjacent windows.

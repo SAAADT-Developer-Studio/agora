@@ -13,7 +13,7 @@
     "version": {
       "type": "string",
       "minLength": 1,
-      "description": "Label stored on ranking_run.config. The packaged file's version is recommended-v4."
+      "description": "Label stored on ranking_run.config. The packaged file's version is recommended-v5."
     },
     "parameters": {
       "type": "object",

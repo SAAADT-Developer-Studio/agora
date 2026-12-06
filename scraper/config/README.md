@@ -16,13 +16,12 @@ vidik-backoffice opens pull requests that edit **only** this file.
 | Format | UTF-8 YAML, one document |
 | Object shape | `{version, parameters}` |
 
-`version` is a non-empty string. The packaged file is `recommended-v4`.
+`version` is a non-empty string. The packaged file is `recommended-v5`.
 Change it when the numbers change so a run can be told apart from the previous
-policy. `recommended-v4` differs from the hardcoded Python defaults in seven
+policy. `recommended-v5` differs from the hardcoded Python defaults in six
 places: `freshness.category_half_lives_hours.kultura` is 24 hours (the Python
 default for that category is 72), `freshness.refresh_fraction` is 0.3 (default
-1, a full restart of the decay clock), `freshness.max_age_grace_hours` is 120
-(default off), `ranking.article_contribution_weight` is
+1, a full restart of the decay clock), `ranking.article_contribution_weight` is
 0.5 (default 1), `ranking.coverage_weight` is 2 (default 1),
 `ranking.momentum_weight` is 0.75 (default 1), and
 `ranking.semantic_importance_weight` is 2 (default 1). Every other parameter
@@ -69,7 +68,7 @@ rejected. `.yaml`, `.yml`, and `.json` are the only accepted suffixes.
 If the file is missing, the job logs an error naming the path and scores with
 the hardcoded Python defaults. `ranking_run.config.version` is then
 `initial-ranking-v1`, which is how a fallback run is told apart from
-`recommended-v4`. If the file exists but is unreadable or invalid, the job
+`recommended-v5`. If the file exists but is unreadable or invalid, the job
 logs the reason and exits non-zero. `agora-ranking.service` is a oneshot, so
 systemd marks that run failed. An invalid file is not replaced with the
 Python defaults.
