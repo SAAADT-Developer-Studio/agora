@@ -18,7 +18,7 @@ jobs:
 
     services:
       postgres:
-        image: postgres:17 # matches the DigitalOcean cluster in infra/main.tf
+        image: pgvector/pgvector:pg17 # Postgres 17 + pgvector, like the DigitalOcean cluster in infra/main.tf
         env:
           POSTGRES_PASSWORD: test
           POSTGRES_DB: test
