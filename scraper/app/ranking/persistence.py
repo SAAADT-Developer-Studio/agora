@@ -171,6 +171,9 @@ def prepare_story(
     not an event time; the earliest member publication is the anchor, the
     same rule the cluster loader uses for snapshot rows. Membership strength
     comes from ``story_similarity`` when it falls in [0, 1], otherwise unknown.
+    A member with an empty or whitespace-only title is omitted. The article
+    row is left unchanged. When every member lacks a title, the snapshot is
+    not rankable and the caller skips the story.
     """
     if story.merged_into_story_id is not None:
         raise ValueError(f"Story {story.id} is merged into {story.merged_into_story_id}")
@@ -178,6 +181,12 @@ def prepare_story(
     ranks = {}
     for membership in story.memberships:
         article = membership.article
+        if not (article.title or "").strip():
+            logging.warning(
+                "Story %s: skipping article %s with an empty title",
+                story.id, article.id,
+            )
+            continue
         llm_rank = article.llm_rank
         if llm_rank is not None and not 1 <= llm_rank <= 10:
             logging.warning(

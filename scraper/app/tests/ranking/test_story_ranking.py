@@ -18,8 +18,9 @@ from app.ranking.persistence import (
     rank_and_save_story, resolve_ranking_config,
 )
 from app.ranking.stories import story_ranking_statement
+from app.tests.ranking.samples import REPORT
 from app.tests.ranking.test_persistence import NOW, stored_story
-from database.schema import RankingRun, StoryRank
+from database.schema import Article, NewsProvider, RankingRun, StoryArticle, StoryRank
 
 
 def test_prepare_story_uses_articles_not_story_birth_or_nearest_article_similarity():
@@ -82,6 +83,78 @@ def test_merged_story_is_refused_and_empty_story_is_not_a_rankable_cluster():
         prepare_story(empty, NOW, RankingConfig(version="test"))
     assert score_story(merged, NOW, RankingConfig(version="test"), ranking_run_id=1) == "skipped"
     assert score_story(empty, NOW, RankingConfig(version="test"), ranking_run_id=1) == "skipped"
+
+
+def _add_member(story, *, article_id, title, story_similarity=0.8):
+    provider = NewsProvider(
+        key=f"publisher-{article_id}", name=f"Publisher {article_id}",
+        url=f"https://publisher-{article_id}.test", rank=0, bias_rating=None,
+    )
+    article = Article(
+        url=f"https://publisher.test/{article_id}", title=title,
+        published_at=story.memberships[0].article.published_at, deck=None,
+        summary="A new railway station.", author=None, content=REPORT,
+        embedding=[1.0, 0.0], image_urls=[], categories=["sport"], llm_rank=8,
+        is_paywalled=False, news_provider_key=provider.key,
+    )
+    article.id = article_id
+    article.news_provider = provider
+    member = StoryArticle(
+        story_id=story.id, article_id=article.id, method="cosine",
+        similarity=0.2, story_similarity=story_similarity,
+    )
+    member.article = article
+    story.memberships.append(member)
+    return article
+
+
+def _blank_title_warnings(caplog, story_id):
+    return [
+        record for record in caplog.records
+        if record.levelno == logging.WARNING
+        and record.exc_info is None
+        and str(story_id) in record.getMessage()
+        and "empty title" in record.getMessage()
+    ]
+
+
+@pytest.mark.parametrize("blank_title", ["", "   ", "\n\t "])
+def test_story_with_one_blank_title_member_scores_the_others(blank_title, caplog):
+    story = stored_story(story_id=19993, article_id=1, title="Council approves station")
+    blank = _add_member(story, article_id=337433, title=blank_title)
+    _add_member(story, article_id=3, title="Second report")
+    control = stored_story(story_id=8, article_id=1, title="Council approves station")
+    _add_member(control, article_id=3, title="Second report")
+    config = RankingConfig(version="test")
+
+    with caplog.at_level(logging.WARNING):
+        snapshot = prepare_story(story, NOW, config)
+
+    assert [article.article_id for article in snapshot.articles] == [1, 3]
+    assert blank.title == blank_title
+    warnings = _blank_title_warnings(caplog, story.id)
+    assert [record.getMessage() for record in warnings] == [
+        "Story 19993: skipping article 337433 with an empty title",
+    ]
+    scored = rank_and_save_story(story, NOW, config, dry_run=True)
+    expected = rank_and_save_story(control, NOW, config, dry_run=True)
+    assert scored.result.score == expected.result.score
+    assert score_story(story, NOW, config, dry_run=True) == "scored"
+    assert not any(record.levelno >= logging.ERROR for record in caplog.records)
+
+
+def test_story_whose_members_all_lack_titles_is_skipped(caplog):
+    story = stored_story(story_id=9, article_id=90, title="")
+    _add_member(story, article_id=91, title=" \t\n")
+    config = RankingConfig(version="test")
+    with caplog.at_level(logging.WARNING):
+        with pytest.raises(ValidationError):
+            prepare_story(story, NOW, config)
+        assert score_story(story, NOW, config, dry_run=True) == "skipped"
+    assert set(record.getMessage() for record in _blank_title_warnings(caplog, story.id)) == {
+        "Story 9: skipping article 90 with an empty title",
+        "Story 9: skipping article 91 with an empty title",
+    }
 
 
 def test_save_inserts_story_rank_and_leaves_the_story_unchanged(monkeypatch):
