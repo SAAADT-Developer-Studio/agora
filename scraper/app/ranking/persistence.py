@@ -5,11 +5,13 @@ from datetime import datetime
 import logging
 from math import isfinite
 
-from sqlalchemy import select, text, update
+from sqlalchemy import func, select, text, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import object_session
 
-from database.schema import STORY_RANK_UNRETAINED, ClusterV2, Story, StoryRank
+from database.schema import (
+    STORY_RANK_UNRETAINED, ClusterV2, RankingRun, Story, StoryRank, StoryRankState,
+)
 
 from app.ranking.article_contribution import ArticleContributionConfig
 from app.ranking.cluster_confidence import ClusterConfidenceConfig
@@ -329,23 +331,156 @@ def rank_and_save_story(
     session = object_session(story)
     if session is None:
         raise RuntimeError(f"Story {story.id} is not attached to a session")
-    session.execute(slim_previous_story_rank(story.id, ranking_run_id))
+    saved = _insert_story_observation(
+        session,
+        ranking_run_id=ranking_run_id,
+        story_id=story.id,
+        score=explanation.result.score,
+        ranked_at=explanation.result.evaluated_at,
+        rank_version=explanation.algorithm_version,
+        rank_components=_summary_components(explanation),
+        rank_category=snapshot.category,
+    )
+    if not saved:
+        return None
+    return explanation
+
+
+def story_score_state(explanation: ClusterRankingExplanation) -> dict:
+    """Pieces an incremental update needs, kept off the story_rank observation.
+
+    ``rank_category`` is the freshness category, which is the same string
+    ``prepare_story`` stores: both come from the casefolded category vote.
+    """
+    return {
+        "summary": _summary_components(explanation),
+        "rank_category": explanation.freshness.category,
+        "rank_version": explanation.algorithm_version,
+        "momentum_facts": [
+            {
+                "publisher_key": item.publisher_key,
+                "published_at": item.published_at.isoformat(),
+                "qualifies": item.qualifies_as_coverage,
+                "is_new": item.is_new_independent_publisher,
+            }
+            for item in explanation.momentum.articles
+        ],
+    }
+
+
+def save_incremental_observation(
+    story: Story, evaluated_at: datetime, config: RankingConfig, components: dict, *,
+    dry_run: bool = False, ranking_run_id: int | None = None,
+) -> dict | None:
+    """Insert the cheap observation. Same conflict and slim rules as a full score.
+
+    Returns the observation, or None when this run already stored the story.
+    ``dry_run=True`` writes nothing. The story row is not modified.
+    """
+    from app.ranking.incremental import cheap_observation
+
+    observation = cheap_observation(components, evaluated_at, config, story_id=story.id)
+    if dry_run:
+        return observation
+    if ranking_run_id is None:
+        raise ValueError("ranking_run_id is required to record a story score")
+    session = object_session(story)
+    if session is None:
+        raise RuntimeError(f"Story {story.id} is not attached to a session")
+    saved = _insert_story_observation(
+        session,
+        ranking_run_id=ranking_run_id,
+        story_id=story.id,
+        score=observation["score"],
+        ranked_at=observation["ranked_at"],
+        rank_version=observation["rank_version"],
+        rank_components=observation["rank_components"],
+        rank_category=observation["rank_category"],
+    )
+    if not saved:
+        return None
+    return observation
+
+
+def upsert_story_rank_state(
+    session, *, story_id: int, scored_at: datetime, input_fingerprint: str,
+    config_fingerprint: str, algorithm_stamp: str, components: dict,
+) -> None:
+    """Insert or replace one story's incremental state in the caller's transaction."""
+    session.execute(
+        pg_insert(StoryRankState)
+        .values(
+            story_id=story_id,
+            scored_at=scored_at,
+            input_fingerprint=input_fingerprint,
+            config_fingerprint=config_fingerprint,
+            algorithm_stamp=algorithm_stamp,
+            components=components,
+        )
+        .on_conflict_do_update(
+            index_elements=["story_id"],
+            set_={
+                "scored_at": scored_at,
+                "input_fingerprint": input_fingerprint,
+                "config_fingerprint": config_fingerprint,
+                "algorithm_stamp": algorithm_stamp,
+                "components": components,
+            },
+        )
+    )
+
+
+def _insert_story_observation(
+    session, *, ranking_run_id: int, story_id: int, score: float, ranked_at: datetime,
+    rank_version: str, rank_components: dict, rank_category: str | None,
+) -> bool:
+    """Slim the previous full row and insert this observation. False means duplicate."""
+    session.execute(slim_previous_story_rank(story_id, ranking_run_id))
     inserted = session.execute(
         pg_insert(StoryRank)
         .values(
             ranking_run_id=ranking_run_id,
-            story_id=story.id,
-            score=explanation.result.score,
-            ranked_at=explanation.result.evaluated_at,
-            rank_version=explanation.algorithm_version,
-            rank_components=_summary_components(explanation),
-            rank_category=snapshot.category,
+            story_id=story_id,
+            score=score,
+            ranked_at=ranked_at,
+            rank_version=rank_version,
+            rank_components=rank_components,
+            rank_category=rank_category,
         )
         .on_conflict_do_nothing(index_elements=["ranking_run_id", "story_id"])
     )
-    if _affected_rows(inserted) == 0:
+    return _affected_rows(inserted) > 0
+
+
+def last_full_rescore_at(session) -> datetime | None:
+    """Evaluation time of the newest succeeded story run that scored every story."""
+    scalar = getattr(session, "scalar", None)
+    if scalar is None:
         return None
-    return explanation
+    return scalar(
+        select(RankingRun.evaluated_at)
+        .where(
+            RankingRun.source == RANKING_SOURCE_STORY,
+            RankingRun.status == "succeeded",
+            RankingRun.full_rescore.is_(True),
+        )
+        .order_by(RankingRun.id.desc())
+        .limit(1)
+    )
+
+
+def succeeded_story_runs_since(session, after: datetime) -> int:
+    """Succeeded story runs evaluated after ``after``. Used by the every-N schedule."""
+    count = session.scalar(
+        select(func.count())
+        .select_from(RankingRun)
+        .where(
+            RankingRun.source == RANKING_SOURCE_STORY,
+            RankingRun.status == "succeeded",
+            RankingRun.evaluated_at > after,
+        )
+    )
+    return int(count or 0)
 
 
 def expire_cluster_ranking(

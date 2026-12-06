@@ -152,6 +152,8 @@ def test_story_batch_query_reads_stories_only():
     assert "story.id >" in paged_sql
     assert "story_rank.ranking_run_id" in paged_sql
     assert "last_article_published_at, story.id" not in paged_sql
+    assert "content" not in sql
+    assert "embedding" not in sql
 
 
 class _Session:
@@ -168,6 +170,8 @@ class _Session:
             return self.lock
         if "to_regclass" in sql:
             return self.story_rank_relation
+        if "full_rescore" in sql:
+            return None
         raise AssertionError(sql)
 
     def execute(self, statement, params=None):
@@ -242,6 +246,8 @@ def test_ranking_run_scores_stories_without_reading_clusters(monkeypatch, caplog
     with caplog.at_level(logging.INFO):
         rank_clusters.main([])
     assert "Finished run 1: 2 scored, 0 expired, 3 skipped." in caplog.text
+    assert "Full rescores: 2 in " in caplog.text
+    assert "Incremental updates: 0 in " in caplog.text
     progress = [record.message for record in caplog.records if record.message.startswith("Run ")]
     assert progress
     assert all("expired" not in message for message in progress)

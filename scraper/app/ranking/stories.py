@@ -2,15 +2,21 @@
 
 The feed does not read the result. This module only selects stories. It does
 not update story, story_article, or any cluster table.
+
+The page query leaves article content and embeddings unloaded. Those columns
+are read only for stories that need a full score.
 """
 
+from copy import deepcopy
 from datetime import datetime
 from typing import Sequence
 
-from sqlalchemy import exists, select
+from sqlalchemy import String, cast, exists, func, literal_column, select
 from sqlalchemy.orm import load_only, selectinload
+from sqlalchemy.orm.attributes import set_committed_value
 
-from database.schema import Article, NewsProvider, Story, StoryArticle, StoryRank
+from database.schema import Article, NewsProvider, Story, StoryArticle, StoryLike, StoryRank, StoryRankState
+from app.ranking.incremental import StoredScore
 
 
 def story_ranking_statement(
@@ -62,8 +68,8 @@ def story_ranking_statement(
             .selectinload(StoryArticle.article)
             .load_only(
                 Article.id, Article.title, Article.published_at, Article.first_seen_at,
-                Article.summary, Article.content, Article.categories, Article.llm_rank,
-                Article.embedding, Article.news_provider_key,
+                Article.summary, Article.categories, Article.llm_rank,
+                Article.news_provider_key,
             )
             .selectinload(Article.news_provider)
             .load_only(NewsProvider.key, NewsProvider.rank),
@@ -75,9 +81,93 @@ def load_story_batch(
     session, *, since: datetime, after_id: int = 0, limit: int = 100,
     ranking_run_id: int | None = None,
 ) -> Sequence[Story]:
-    """Load one page with each member's article history already populated."""
+    """Load one page. Member bodies and embeddings stay unloaded."""
     return session.scalars(
         story_ranking_statement(
             since=since, after_id=after_id, limit=limit, ranking_run_id=ranking_run_id,
         )
     ).all()
+
+
+def load_body_revisions(session, article_ids: Sequence[int]) -> dict[int, str]:
+    """Row versions for content and embedding, without reading either column.
+
+    ``xmin`` changes when those columns are updated. The ranking worker uses it
+    as the body digest so an unchanged story never loads the text or the vector.
+    """
+    if not article_ids:
+        return {}
+    result = session.execute(
+        select(Article.id, cast(literal_column("article.xmin"), String))
+        .where(Article.id.in_(list(article_ids)))
+    )
+    rows = getattr(result, "all", None)
+    if rows is None:
+        return {}
+    return {int(row[0]): str(row[1]) for row in rows() if row[1] is not None}
+
+
+def load_like_counts(session, story_ids: Sequence[int]) -> dict[int, int]:
+    """Active likes per story. Stories with none are absent and count as zero."""
+    if not story_ids:
+        return {}
+    result = session.execute(
+        select(StoryLike.story_id, func.count())
+        .where(StoryLike.story_id.in_(list(story_ids)))
+        .group_by(StoryLike.story_id)
+    )
+    rows = getattr(result, "all", None)
+    if rows is None:
+        return {}
+    return {int(row[0]): int(row[1]) for row in rows()}
+
+
+def load_stored_scores(session, story_ids: Sequence[int]) -> dict[int, StoredScore]:
+    """Last incremental state for the page. Missing rows have not been scored yet."""
+    scalars = getattr(session, "scalars", None)
+    if scalars is None or not story_ids:
+        return {}
+    rows = scalars(
+        select(StoryRankState).where(StoryRankState.story_id.in_(list(story_ids)))
+    ).all()
+    # Drop the instances so the later upsert is the only write. A flush of the
+    # loaded row would put the previous scored_at back over that upsert.
+    expunge = getattr(session, "expunge", None)
+    stored = {}
+    for row in rows:
+        stored[row.story_id] = StoredScore(
+            scored_at=row.scored_at,
+            input_fingerprint=row.input_fingerprint,
+            config_fingerprint=row.config_fingerprint,
+            algorithm_stamp=row.algorithm_stamp,
+            components=deepcopy(row.components),
+        )
+        if expunge is not None:
+            expunge(row)
+    return stored
+
+
+def load_article_bodies(session, stories: Sequence[Story]) -> None:
+    """Fill content and embeddings for stories that are about to be fully scored.
+
+    Values are marked committed so the session does not write them back.
+    Stories that are only decayed are not passed here.
+    """
+    articles = [membership.article for story in stories for membership in story.memberships]
+    ids = [article.id for article in articles if article.id is not None]
+    if not ids:
+        return
+    result = session.execute(
+        select(Article.id, Article.content, Article.embedding).where(Article.id.in_(ids))
+    )
+    rows = getattr(result, "all", None)
+    if rows is None:
+        return
+    by_id = {int(row[0]): (row[1], row[2]) for row in rows()}
+    for article in articles:
+        loaded = by_id.get(article.id)
+        if loaded is None:
+            continue
+        content, embedding = loaded
+        set_committed_value(article, "content", content)
+        set_committed_value(article, "embedding", list(embedding) if embedding is not None else None)

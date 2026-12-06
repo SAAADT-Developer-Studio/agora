@@ -175,6 +175,12 @@ class RankingRun(Base):
         String, default="cluster", server_default=text("'cluster'")
     )
     failed_story_id: Mapped[Optional[int]] = mapped_column(Integer, default=None)
+    # True when this run fully rescored every story. Incremental runs leave it
+    # false so the next run can tell a daily full sweep from a story that was
+    # rescored on its own because its inputs changed.
+    full_rescore: Mapped[bool] = mapped_column(
+        Boolean, default=False, server_default=text("false")
+    )
 
     __table_args__ = (
         Index("ix_ranking_run_started_at", "started_at"),
@@ -242,6 +248,27 @@ class StoryRank(Base):
             postgresql_where=text(STORY_RANK_UNRETAINED),
         ),
     )
+
+
+class StoryRankState(Base):
+    """Inputs and stable score pieces from the last time a story was scored.
+
+    One row per story. The ranking job reads it to decide whether the next
+    observation can recompute time decay or must score the story again. It is
+    not a feed input. ``story_rank`` remains the observation history.
+    """
+
+    __tablename__ = "story_rank_state"
+
+    story_id: Mapped[int] = mapped_column(
+        ForeignKey("story.id", ondelete="CASCADE", name="story_rank_state_story_id_fkey"),
+        primary_key=True,
+    )
+    scored_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    input_fingerprint: Mapped[str] = mapped_column(String)
+    config_fingerprint: Mapped[str] = mapped_column(String)
+    algorithm_stamp: Mapped[str] = mapped_column(String)
+    components: Mapped[dict] = mapped_column(JSONB)
 
 
 # Clusters the ranking expiry sweep still has to visit. A stored 0 with

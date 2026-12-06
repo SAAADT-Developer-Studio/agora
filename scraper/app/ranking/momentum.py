@@ -1,6 +1,7 @@
 """Measure changes in independently written coverage across adjacent time windows."""
 
 from collections import Counter
+from collections.abc import Sequence
 from datetime import datetime, timedelta, timezone
 from math import expm1, fsum
 from typing import Literal
@@ -132,6 +133,51 @@ def _summarize_window(
     )
 
 
+def momentum_score_from_facts(
+    facts: Sequence[tuple[str, datetime, bool, bool]],
+    evaluated_at: datetime,
+    policy: MomentumConfig,
+) -> float:
+    """Recompute momentum from stored per-article facts, without article text.
+
+    Each fact is ``(publisher_key, published_at, qualifies, is_new)`` in the
+    same order ``score_momentum`` walks contributions. ``qualifies`` and
+    ``is_new`` come from the last full score. Only the window clock changes.
+    """
+    evaluated_at = evaluated_at.astimezone(timezone.utc)
+    duration = timedelta(hours=policy.window_hours)
+    hours = duration.total_seconds() / 3600.0
+    recent_start = evaluated_at - duration
+    previous_start = recent_start - duration
+    window_counts: Counter[tuple[str, str]] = Counter()
+    recent_credits: list[float] = []
+    previous_credits: list[float] = []
+    for publisher, published_at, qualifies, is_new in facts:
+        published_at = published_at.astimezone(timezone.utc)
+        window: MomentumWindowName = (
+            "recent" if published_at > recent_start else
+            "previous" if published_at > previous_start else "history"
+        )
+        if not qualifies or window == "history":
+            continue
+        window_counts[(window, publisher)] += 1
+        ordinal = window_counts[(window, publisher)]
+        article_credit = (1.0 if ordinal == 1 else
+                          policy.publisher_repeat_credit
+                          * (1.0 - policy.publisher_repeat_decay)
+                          * policy.publisher_repeat_decay ** (ordinal - 2))
+        credit = (policy.new_publisher_weight * float(is_new)
+                  + (1.0 - policy.new_publisher_weight) * article_credit)
+        (recent_credits if window == "recent" else previous_credits).append(credit)
+    recent_credit = fsum(recent_credits)
+    previous_credit = fsum(previous_credits)
+    total_credit = recent_credit + previous_credit
+    relative_change = ((recent_credit - previous_credit) / total_credit) if total_credit else 0.0
+    activity = -expm1(-(recent_credit / hours) / policy.velocity_scale_per_hour)
+    multiplier = 1.0 - policy.acceleration_weight * (1.0 - relative_change) / 2.0
+    return activity * multiplier
+
+
 def score_momentum(
     cluster: RankableCluster, evaluated_at: datetime, config: RankingConfig,
 ) -> MomentumResult:
@@ -204,8 +250,18 @@ def score_momentum(
     multiplier = 1.0 - policy.acceleration_weight * (1.0 - relative_change) / 2.0
     trend = ("inactive" if not total_credit else "accelerating" if velocity_change > 0.0
              else "slowing" if velocity_change < 0.0 else "steady")
+    # Same number the cheap path replays from stored facts. Keeping one formula
+    # means a later edit cannot move the full score away from the incremental one.
+    momentum_score = momentum_score_from_facts(
+        tuple(
+            (item.publisher_key, item.published_at, item.qualifies_as_coverage,
+             item.is_new_independent_publisher)
+            for item in decisions
+        ),
+        evaluated_at, policy,
+    )
     return MomentumResult(
-        cluster_id=cluster.cluster_id, momentum_score=activity * multiplier, window_hours=hours,
+        cluster_id=cluster.cluster_id, momentum_score=momentum_score, window_hours=hours,
         previous_window=previous, recent_window=recent,
         velocity_change_per_hour=velocity_change,
         acceleration_per_hour_squared=velocity_change / hours,

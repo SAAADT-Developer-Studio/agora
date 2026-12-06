@@ -4,6 +4,13 @@ The score is observation-only. It is not an input to feed ordering, and this
 command does not update story rows or any cluster table. Each run inserts
 ``story_rank`` rows and one ``ranking_run`` row with ``source='story'``.
 
+Stories whose score inputs are unchanged since they were last scored are not
+fully scored. Their observation is a freshness and momentum update from stored
+components. ``--full-rescore`` or ``RANKING_FORCE_FULL_RESCORE=1`` scores
+every story. A full sweep also runs when the last one is older than
+``RANKING_FULL_RESCORE_HOURS`` (default 24) or when
+``RANKING_FULL_RESCORE_EVERY_N_RUNS`` succeeded story runs have finished.
+
 Full component summaries are kept only on the latest row per story. After
 scoring, the run deletes ``story_rank`` rows older than the retention window
 and finished ``source='story'`` runs that no longer have any. Cluster rows,
@@ -18,8 +25,10 @@ import argparse
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 import logging
+import os
 from pathlib import Path
 import signal
+import time
 
 
 # Transaction-scoped, so it also works through transaction-pooling proxies.
@@ -134,16 +143,31 @@ def retain_story_observations(cutoff: datetime, *, guard) -> int:
     return expired
 
 
-def _score_pages(args, config, *, run_id, evaluated_at, since, guard, scored, skipped, failure):
-    """Score stories one committed page at a time. There is no cluster expiry pass."""
+def _score_pages(
+    args, config, *, run_id, evaluated_at, since, guard, scored, skipped, failure,
+    force_full, config_fingerprint, stamp,
+):
+    """Score stories one committed page at a time. There is no cluster expiry pass.
+
+    Unchanged stories take the cheap path and are not counted as full rescores.
+    Returns scored, skipped, full, incremental, and seconds spent looking up
+    inputs, fully scoring, and incrementally updating.
+    """
     from sqlalchemy import text, update
     from database.schema import RankingRun
+    from app.ranking.incremental import classify_story
     from app.ranking.job import score_story
-    from app.ranking.stories import load_story_batch
+    from app.ranking.stories import (
+        load_article_bodies, load_body_revisions, load_like_counts, load_stored_scores,
+        load_story_batch,
+    )
 
     after_id = 0
+    full_count = incremental_count = 0
+    lookup_seconds = full_seconds = incremental_seconds = 0.0
     while True:
         batch_scored = batch_skipped = 0
+        batch_full = batch_incremental = 0
         with ranking_session() as uow:
             stories = load_story_batch(
                 uow.session, since=since, after_id=after_id, limit=args.batch_size,
@@ -151,18 +175,68 @@ def _score_pages(args, config, *, run_id, evaluated_at, since, guard, scored, sk
             )
             if not stories:
                 break
-            for story in stories:
+            started = time.perf_counter()
+            article_ids = [
+                membership.article.id
+                for story in stories for membership in story.memberships
+                if membership.article is not None and membership.article.id is not None
+            ]
+            story_ids = [story.id for story in stories]
+            revisions = load_body_revisions(uow.session, article_ids)
+            likes = load_like_counts(uow.session, story_ids)
+            states = load_stored_scores(uow.session, story_ids)
+            decisions = [
+                classify_story(
+                    story, revisions, likes.get(story.id, 0), states.get(story.id),
+                    config_fingerprint, stamp, evaluated_at, force_full=force_full,
+                )
+                for story in stories
+            ]
+            lookup_seconds += time.perf_counter() - started
+            full_stories = [
+                (story, decision)
+                for story, decision in zip(stories, decisions, strict=True)
+                if decision.mode == "full"
+            ]
+            cheap_stories = [
+                (story, decision)
+                for story, decision in zip(stories, decisions, strict=True)
+                if decision.mode == "cheap"
+            ]
+            started = time.perf_counter()
+            load_article_bodies(uow.session, [
+                story for story, _decision in full_stories
+                if story.memberships and story.merged_into_story_id is None
+            ])
+            for story, decision in full_stories:
                 failure["story_id"] = story.id
                 outcome = score_story(
                     story, evaluated_at, config,
-                    dry_run=args.dry_run, ranking_run_id=run_id,
+                    dry_run=args.dry_run, ranking_run_id=run_id, decision=decision,
                 )
                 if outcome == "scored":
                     batch_scored += 1
+                    batch_full += 1
                     if batch_scored % 25 == 0:
                         logging.info("Calculated %d scores so far", scored + batch_scored)
                 elif outcome == "skipped":
                     batch_skipped += 1
+            full_seconds += time.perf_counter() - started
+            started = time.perf_counter()
+            for story, decision in cheap_stories:
+                failure["story_id"] = story.id
+                outcome = score_story(
+                    story, evaluated_at, config,
+                    dry_run=args.dry_run, ranking_run_id=run_id, decision=decision,
+                )
+                if outcome == "scored":
+                    batch_scored += 1
+                    batch_incremental += 1
+                    if batch_scored % 25 == 0:
+                        logging.info("Calculated %d scores so far", scored + batch_scored)
+                elif outcome == "skipped":
+                    batch_skipped += 1
+            incremental_seconds += time.perf_counter() - started
             failure["story_id"] = None
             after_id = stories[-1].id
             if run_id is not None:
@@ -176,12 +250,17 @@ def _score_pages(args, config, *, run_id, evaluated_at, since, guard, scored, sk
             guard.session.execute(text("SELECT 1"))
         scored += batch_scored
         skipped += batch_skipped
+        full_count += batch_full
+        incremental_count += batch_incremental
         logging.info(
-            "Run %s%s: %d scored, %d skipped",
+            "Run %s%s: %d scored, %d skipped, %d full, %d incremental",
             run_id, " (dry run; no writes)" if args.dry_run else "",
-            scored, skipped,
+            scored, skipped, full_count, incremental_count,
         )
-    return scored, skipped
+    return (
+        scored, skipped, full_count, incremental_count,
+        full_seconds, incremental_seconds, lookup_seconds,
+    )
 
 
 def run_ranking(args, config) -> None:
@@ -206,8 +285,30 @@ def run_ranking(args, config) -> None:
                 "story_rank is missing; skipping this ranking run until migrations create it"
             )
             return
+        if guard.session.scalar(text("SELECT to_regclass('story_rank_state')")) is None:
+            logging.error(
+                "story_rank_state is missing; skipping this ranking run until migrations create it"
+            )
+            return
+        from app.ranking.incremental import (
+            algorithm_stamp, config_fingerprint, run_should_fully_rescore,
+        )
+        from app.ranking.persistence import last_full_rescore_at, succeeded_story_runs_since
+
         evaluated_at = datetime.now(timezone.utc)
         since = evaluated_at - timedelta(days=args.days)
+        settings = args.rescore
+        last_full = last_full_rescore_at(guard.session)
+        runs_since = (
+            succeeded_story_runs_since(guard.session, last_full)
+            if last_full is not None and settings.every_n_runs > 0 else 0
+        )
+        force_full, reason = run_should_fully_rescore(
+            evaluated_at=evaluated_at, last_full_at=last_full,
+            runs_since_full=runs_since, settings=settings,
+        )
+        fingerprint = config_fingerprint(config)
+        stamp = algorithm_stamp()
         run_id = None
         if not args.dry_run:
             with ranking_session() as uow:
@@ -219,22 +320,28 @@ def run_ranking(args, config) -> None:
                 run = RankingRun(
                     evaluated_at=evaluated_at, started_at=evaluated_at, window_days=args.days,
                     algorithm_version=ALGORITHM_VERSION, config=config.model_dump(mode="json"),
-                    source=RANKING_SOURCE_STORY,
+                    source=RANKING_SOURCE_STORY, full_rescore=force_full,
                 )
                 uow.session.add(run)
                 uow.session.flush()
                 run_id = run.id
 
         logging.info(
-            "Ranking run %s scores stories with last_article_published_at >= %s",
-            run_id if run_id is not None else "dry-run", since,
+            "Ranking run %s scores stories with last_article_published_at >= %s (%s)",
+            run_id if run_id is not None else "dry-run", since, reason,
         )
         scored = skipped = expired = 0
+        full_count = incremental_count = 0
+        full_seconds = incremental_seconds = lookup_seconds = 0.0
         failure = {"story_id": None}
         try:
-            scored, skipped = _score_pages(
+            (
+                scored, skipped, full_count, incremental_count,
+                full_seconds, incremental_seconds, lookup_seconds,
+            ) = _score_pages(
                 args, config, run_id=run_id, evaluated_at=evaluated_at, since=since,
                 guard=guard, scored=scored, skipped=skipped, failure=failure,
+                force_full=force_full, config_fingerprint=fingerprint, stamp=stamp,
             )
             if run_id is not None:
                 guard.session.execute(text("SELECT 1"))
@@ -268,9 +375,12 @@ def run_ranking(args, config) -> None:
                 )
                 expired = 0
         logging.info(
-            "Finished run %s%s: %d scored, %d expired, %d skipped. Evaluation time: %s",
+            "Finished run %s%s: %d scored, %d expired, %d skipped. "
+            "Full rescores: %d in %.3fs. Incremental updates: %d in %.3fs. "
+            "Input lookup: %.3fs. Evaluation time: %s",
             run_id, " (dry run; no writes)" if args.dry_run else "",
-            scored, expired, skipped, evaluated_at,
+            scored, expired, skipped, full_count, full_seconds, incremental_count,
+            incremental_seconds, lookup_seconds, evaluated_at,
         )
 
 
@@ -291,6 +401,10 @@ def main(argv: list[str] | None = None) -> None:
         ),
     )
     parser.add_argument("--dry-run", action="store_true", help="Preview scores without any database writes")
+    parser.add_argument(
+        "--full-rescore", action="store_true",
+        help="Score every story, ignoring input fingerprints. Same as RANKING_FORCE_FULL_RESCORE=1",
+    )
     args = parser.parse_args(argv)
 
     # --help requires neither a database URL nor any LLM/API credentials.
@@ -310,6 +424,13 @@ def main(argv: list[str] | None = None) -> None:
         raise SystemExit(1) from exc
     if config_path.is_file():
         logging.info("Loaded ranking config %s version %s", config_path, config.version)
+    from app.ranking.incremental import rescore_settings_from_env
+
+    try:
+        args.rescore = rescore_settings_from_env(os.environ, cli_force=args.full_rescore)
+    except ValueError as exc:
+        logging.error("%s", exc)
+        raise SystemExit(1) from exc
     run_ranking(args, config)
 
 
