@@ -503,7 +503,18 @@ fallback, a first-report fallback, or unavailable history. Fallbacks leave
 `last_meaningful_update_at=None`. Each `ArticleFreshnessDecision` records whether
 the article qualifies and its reason, novelty, and new-text fraction. Results
 also include excluded IDs, evaluation time, configuration version, and
-`freshness-v1` with the contributing algorithm versions.
+`freshness-v2` with the contributing algorithm versions.
+
+Two settings limit how far an older story can climb back. With
+`refresh_fraction` below 1, a meaningful development after the first report
+recovers only that share of the freshness lost since the previous anchor:
+`after = before + refresh_fraction × (1 − before)`. `decay_started_at` is then
+the effective anchor that reproduces `after`, not a publication time. With
+`max_age_grace_hours` set, freshness is also capped once the story is older
+than the grace period: `2 ** (-(story_age − grace) / max_age_half_life_hours)`,
+where story age counts from `first_report_at`, the earliest eligible report.
+`max_age_cap` records that cap. The Python defaults (1 and off) keep the
+`freshness-v1` behavior.
 
 This event freshness component is separate from RANK-2's per-article freshness
 factor. Article contribution still discounts each report by its own age. The
@@ -1059,7 +1070,7 @@ engine. Thresholds and weights remain initial policies requiring calibration.
 The pure engine remains database-independent and still scores a `RankableCluster`.
 `prepare_story()` adapts one streaming story to that contract. The story id is
 passed as `cluster_id` inside the engine and is not written back. The observation
-job loads `recommended-v3` from `scraper/config/ranking.yaml`. Run commands from the Agora repository root:
+job loads `recommended-v4` from `scraper/config/ranking.yaml`. Run commands from the Agora repository root:
 
 ```bash
 make migrate

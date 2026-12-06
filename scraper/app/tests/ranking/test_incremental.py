@@ -57,9 +57,10 @@ def _components() -> dict:
             "terms": terms,
             "last_meaningful_update_at": published,
             "decay_started_at": published,
+            "freshness_first_report_at": published,
             "freshness_anchor_basis": "initial_report",
             "category_half_life_hours": 6.0,
-            "algorithm_versions": {"freshness": "freshness-v1"},
+            "algorithm_versions": {"freshness": "freshness-v2"},
             "syndication_algorithm_version": "syndication-v1",
             "category_policy": "earliest-report-per-publisher-excluding-family-copies-v1",
         },
@@ -260,3 +261,30 @@ def test_cheap_update_matches_full_rescore_after_time_passes(monkeypatch):
     assert cheap["rank_category"] == snapshot.category
     assert cheap["rank_version"] == full.algorithm_version
     assert cheap["ranked_at"] == full.result.evaluated_at
+
+
+@pytest.mark.parametrize("hours_later", [0, 8])
+def test_cheap_update_matches_full_rescore_with_partial_refresh_and_age_cap(hours_later):
+    story = _reported_story()
+    config = resolve_ranking_config(RankingConfig(
+        version="incremental-equiv-v4",
+        parameters={"freshness": {
+            # A small grace and short half-life make the age cap the binding limit.
+            "refresh_fraction": 0.3, "max_age_grace_hours": 24.0, "max_age_half_life_hours": 1.0,
+        }},
+    ))
+    initial = explain_cluster_ranking(prepare_story(story, NOW, config), NOW, config)
+    state = story_score_state(initial)
+    later = NOW + timedelta(hours=hours_later)
+    full = explain_cluster_ranking(prepare_story(story, later, config), later, config)
+    cheap = cheap_observation(state, later, config, story_id=story.id)
+    assert full.freshness.max_age_cap < 1.0
+    assert full.freshness.freshness_score == pytest.approx(full.freshness.max_age_cap)
+    _assert_close(cheap["score"], full.result.score)
+    _assert_close(cheap["rank_components"], _summary_components(full))
+
+
+def test_state_without_first_report_time_takes_a_full_score():
+    components = _components()
+    del components["summary"]["freshness_first_report_at"]
+    assert not state_is_reusable(components)
