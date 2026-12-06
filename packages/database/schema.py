@@ -88,6 +88,24 @@ class Article(Base):
 
     __table_args__ = (
         Index("ix_article_published_at_news_provider_key", "published_at", "news_provider_key"),
+        # agora-web-app /iskanje. Expressions as Postgres reflects them, so
+        # `alembic check` sees no change; the web app's queries repeat them.
+        Index(
+            "ix_article_search_tsv_folded",
+            text(
+                "to_tsvector('simple'::regconfig, translate((title::text || ' '::text) "
+                "|| COALESCE(summary, ''::character varying)::text, "
+                "'čšžćđČŠŽĆĐ'::text, 'cszcdCSZCD'::text))"
+            ),
+            postgresql_using="gin",
+            postgresql_where=text("published_at >= '2026-09-01 00:00:00+00'::timestamp with time zone"),
+        ),
+        Index(
+            "ix_article_embedding_hnsw",
+            text("(embedding::halfvec(768)) halfvec_cosine_ops"),
+            postgresql_using="hnsw",
+            postgresql_where=text("published_at >= '2026-09-01 00:00:00+00'::timestamp with time zone"),
+        ),
     )
 
     def __repr__(self):
