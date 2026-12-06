@@ -13,7 +13,7 @@
     "version": {
       "type": "string",
       "minLength": 1,
-      "description": "Label stored on ranking_run.config. The packaged file's version is recommended-v3."
+      "description": "Label stored on ranking_run.config. The packaged file's version is recommended-v4."
     },
     "parameters": {
       "type": "object",
@@ -304,6 +304,32 @@
               "exclusiveMinimum": 0.0,
               "maximum": 1.0,
               "title": "Minimum New Text Fraction",
+              "type": "number"
+            },
+            "refresh_fraction": {
+              "default": 1.0,
+              "exclusiveMinimum": 0.0,
+              "maximum": 1.0,
+              "title": "Refresh Fraction",
+              "type": "number"
+            },
+            "max_age_grace_hours": {
+              "anyOf": [
+                {
+                  "minimum": 0.0,
+                  "type": "number"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Max Age Grace Hours"
+            },
+            "max_age_half_life_hours": {
+              "default": 24.0,
+              "exclusiveMinimum": 0.0,
+              "title": "Max Age Half Life Hours",
               "type": "number"
             }
           },

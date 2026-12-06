@@ -47,7 +47,9 @@ from app.ranking.cluster_confidence import (
 from app.ranking.contracts import RankingComponentScores, RankingConfig
 from app.ranking.coverage import ALGORITHM_VERSION as COVERAGE_VERSION
 from app.ranking.engine import ALGORITHM_VERSION as ENGINE_VERSION
-from app.ranking.freshness import ALGORITHM_VERSION as FRESHNESS_VERSION
+from app.ranking.freshness import (
+    ALGORITHM_VERSION as FRESHNESS_VERSION, FreshnessConfig, max_age_cap,
+)
 from app.ranking.momentum import (
     ALGORITHM_VERSION as MOMENTUM_VERSION, MomentumConfig, momentum_score_from_facts,
 )
@@ -57,14 +59,15 @@ from app.ranking.syndication import ALGORITHM_VERSION as SYNDICATION_VERSION
 
 
 # Bump when the stored component shape changes so old rows take a full score.
-STATE_VERSION = "1"
+STATE_VERSION = "2"
 _FALSE = {"0", "false", "no", "off"}
 _TRUE = {"1", "true", "yes", "on"}
 _SUMMARY_KEYS = (
     "article_contribution_score", "coverage_score", "momentum_score",
     "semantic_importance_score", "publisher_authority_score", "freshness_score",
     "cluster_confidence_score", "base_score", "freshness_factor", "confidence_factor",
-    "terms", "last_meaningful_update_at", "decay_started_at", "freshness_anchor_basis",
+    "terms", "last_meaningful_update_at", "decay_started_at", "freshness_first_report_at",
+    "freshness_anchor_basis",
     "category_half_life_hours", "algorithm_versions", "syndication_algorithm_version",
     "category_policy",
 )
@@ -333,7 +336,11 @@ def cheap_observation(
         for fact in components["momentum_facts"]
     )
     momentum = momentum_score_from_facts(facts, evaluated_at, policy)
-    freshness = _freshness(summary.get("decay_started_at"), float(summary["category_half_life_hours"]), evaluated_at)
+    freshness = _freshness(
+        summary.get("decay_started_at"), summary.get("freshness_first_report_at"),
+        float(summary["category_half_life_hours"]), evaluated_at,
+        FreshnessConfig.model_validate(config.parameters.get("freshness", {})),
+    )
     scores = {
         "article_contribution_score": float(summary["article_contribution_score"]),
         "coverage_score": float(summary["coverage_score"]),
@@ -431,15 +438,27 @@ def _eligible(member: MemberScoringInput, at: datetime) -> bool:
     return True
 
 
-def _freshness(anchor_raw: str | None, half_life_hours: float, evaluated_at: datetime) -> float:
-    """Same decay ``score_freshness`` applies once an anchor and half-life are known."""
+def _freshness(
+    anchor_raw: str | None, first_report_raw: str | None, half_life_hours: float,
+    evaluated_at: datetime, policy: FreshnessConfig,
+) -> float:
+    """Same decay and story-age cap ``score_freshness`` applies once its anchors are known."""
     if anchor_raw is None:
         return 0.0
-    anchor = datetime.fromisoformat(anchor_raw)
-    if anchor.tzinfo is None or anchor.utcoffset() is None:
-        raise ValueError("decay anchor must have a timezone")
-    age_hours = (evaluated_at.astimezone(timezone.utc) - anchor.astimezone(timezone.utc)).total_seconds() / 3600.0
-    return 2.0 ** (-age_hours / half_life_hours)
+    anchor = _aware(anchor_raw, "decay anchor")
+    evaluated_at = evaluated_at.astimezone(timezone.utc)
+    age_hours = (evaluated_at - anchor).total_seconds() / 3600.0
+    freshness = 2.0 ** (-age_hours / half_life_hours)
+    first_report = _aware(first_report_raw, "first report time") if first_report_raw else None
+    cap = max_age_cap(first_report, evaluated_at, policy)
+    return freshness if cap is None else min(freshness, cap)
+
+
+def _aware(raw: str, name: str) -> datetime:
+    value = datetime.fromisoformat(raw)
+    if value.tzinfo is None or value.utcoffset() is None:
+        raise ValueError(f"{name} must have a timezone")
+    return value.astimezone(timezone.utc)
 
 
 def _env_flag(environ: Mapping[str, str], name: str) -> bool:

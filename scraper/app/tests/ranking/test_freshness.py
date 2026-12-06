@@ -1,6 +1,6 @@
 from datetime import datetime, timedelta, timezone
 from itertools import permutations
-from math import isfinite
+from math import isfinite, log2
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -42,7 +42,9 @@ def test_initial_report_establishes_the_event_clock_with_explainable_output():
     assert result.age_hours == 48
     assert result.freshness_score == 0.25
     assert result.articles[0].qualifies_as_development
-    assert result.algorithm_version == "freshness-v1"
+    assert result.algorithm_version == "freshness-v2"
+    assert result.first_report_at == OLD
+    assert result.max_age_cap is None
     assert result.article_contribution_algorithm_version == "article-contribution-v2"
     assert result.syndication_algorithm_version == "syndication-v1"
     assert result.config_version == "freshness-test-v1"
@@ -66,6 +68,81 @@ def test_a_meaningful_development_refreshes_from_its_publication_time():
     assert result.anchor_basis == "meaningful_development"
     assert result.age_hours == 6
     assert result.freshness_score == pytest.approx(2 ** (-6 / 24))
+
+
+SECOND_UPDATE = (
+    "Inspectors closed the excavation site on Friday after cracks appeared in a retaining "
+    "wall beside the terminal. The mayor ordered an independent safety review and paused "
+    "payments to the main contractor until engineers certify the structure. Commuters "
+    "should expect diverted trams for at least three weeks while crews reinforce the "
+    "embankment with steel anchors and monitoring sensors."
+)
+
+
+def _development(article_id, published_at, content=UPDATE, embedding=(0.0, 1.0)):
+    return article(article_id, content=content, summary=content, embedding=embedding,
+                   published_at=published_at)
+
+
+def test_partial_refresh_recovers_only_a_share_of_the_lost_freshness():
+    update_time = NOW - timedelta(hours=6)
+    full = score(article(1), _development(2, update_time))
+    partial = score(article(1), _development(2, update_time), refresh_fraction=0.3)
+    before = 2 ** (-42 / 24)
+    after = before + 0.3 * (1 - before)
+    assert partial.freshness_score == pytest.approx(after * 2 ** (-6 / 24))
+    assert partial.freshness_score < full.freshness_score
+    assert partial.freshness_score > score(article(1)).freshness_score
+    # The development is still reported; the anchor is the effective one.
+    assert partial.last_meaningful_update_at == update_time
+    assert partial.latest_meaningful_article_id == 2
+    assert partial.anchor_basis == "meaningful_development"
+    assert partial.decay_started_at < update_time
+    assert partial.age_hours == pytest.approx(-24 * log2(partial.freshness_score))
+
+
+def test_partial_refresh_does_not_change_the_initial_report():
+    assert (score(article(1, published_at=NOW), refresh_fraction=0.3).freshness_score
+            == score(article(1, published_at=NOW)).freshness_score == 1.0)
+
+
+def test_repeated_developments_accumulate_but_one_report_cannot_restart_an_old_story():
+    one = score(article(1), _development(2, NOW), refresh_fraction=0.3)
+    assert one.freshness_score == pytest.approx(0.25 + 0.3 * 0.75)
+    # A second, different development keeps adding, so continued news still revives a story.
+    two = score(article(1), _development(2, NOW - timedelta(hours=1)),
+                _development(3, NOW, content=SECOND_UPDATE, embedding=(-1.0, 0.0)),
+                refresh_fraction=0.3)
+    assert [item.qualifies_as_development for item in two.articles] == [True, True, True]
+    first = 0.25 * 2 ** (1 / 24)  # the old report's freshness an hour earlier
+    after_first = (first + 0.3 * (1 - first)) * 2 ** (-1 / 24)
+    assert two.freshness_score == pytest.approx(after_first + 0.3 * (1 - after_first))
+    assert one.freshness_score < two.freshness_score < 1.0
+
+
+def test_max_age_cap_is_off_by_default_and_inactive_during_the_grace_period():
+    first = NOW - timedelta(hours=100)
+    result = score(article(1, published_at=first), _development(2, NOW), max_age_grace_hours=120)
+    assert result.max_age_cap == 1.0
+    assert result.freshness_score == 1.0
+    assert score(article(1, published_at=first), _development(2, NOW)).max_age_cap is None
+
+
+def test_max_age_cap_limits_an_old_story_even_after_a_full_refresh():
+    first = NOW - timedelta(hours=150)
+    result = score(article(1, published_at=first), _development(2, NOW),
+                   max_age_grace_hours=120, max_age_half_life_hours=24)
+    assert result.first_report_at == first
+    assert result.max_age_cap == pytest.approx(2 ** (-30 / 24))
+    assert result.freshness_score == pytest.approx(2 ** (-30 / 24))
+    assert result.last_meaningful_update_at == NOW
+
+
+def test_max_age_cap_does_not_raise_freshness_that_is_already_lower():
+    first = NOW - timedelta(hours=150)
+    result = score(article(1, published_at=first), max_age_grace_hours=120)
+    assert result.freshness_score == pytest.approx(2 ** (-150 / 24))
+    assert result.freshness_score < result.max_age_cap
 
 
 @pytest.mark.parametrize("copy", [REPORT, REPORT.upper(), REPORT.replace("spring", "summer")])

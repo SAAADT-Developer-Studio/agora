@@ -243,6 +243,10 @@ def _summary_components(explanation: ClusterRankingExplanation) -> dict:
             explanation.freshness.decay_started_at.isoformat()
             if explanation.freshness.decay_started_at else None
         ),
+        "freshness_first_report_at": (
+            explanation.freshness.first_report_at.isoformat()
+            if explanation.freshness.first_report_at else None
+        ),
         "freshness_anchor_basis": explanation.freshness.anchor_basis,
         "category_half_life_hours": explanation.freshness.category_half_life_hours,
         "algorithm_versions": {
