@@ -31,7 +31,9 @@ def engine():
     admin = create_engine(url)
     with admin.begin() as connection:
         connection.execute(text(f'CREATE SCHEMA "{name}"'))
-    engine = create_engine(url, connect_args={"options": f"-csearch_path={name}"})
+        # Article's search index needs pgvector's halfvec, which lives in public.
+        connection.execute(text("CREATE EXTENSION IF NOT EXISTS vector"))
+    engine = create_engine(url, connect_args={"options": f"-csearch_path={name},public"})
     try:
         Base.metadata.create_all(engine)
         yield engine
