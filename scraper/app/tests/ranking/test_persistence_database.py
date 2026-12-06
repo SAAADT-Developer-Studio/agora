@@ -1132,3 +1132,76 @@ def test_unretained_index_migration_keeps_rows(db_engine):
     with Session(db_engine) as session:
         assert session.get(StoryRank, (run_id, 1)).score == 0.5
         assert session.get(Story, 1).title == "Station"
+
+
+def test_second_run_updates_unchanged_story_without_loading_bodies(db_engine, monkeypatch):
+    from sqlalchemy.orm import selectinload
+
+    from database import unit_of_work
+    from database.schema import Article, StoryArticle
+    from app.ranking.engine import explain_cluster_ranking
+    from app.ranking.persistence import prepare_story, resolve_ranking_config
+
+    monkeypatch.setattr(unit_of_work, "SessionMaker", sessionmaker(db_engine))
+    monkeypatch.delenv("RANKING_FORCE_FULL_RESCORE", raising=False)
+    monkeypatch.setenv("RANKING_FULL_RESCORE_HOURS", "24")
+    monkeypatch.setenv("RANKING_FULL_RESCORE_EVERY_N_RUNS", "0")
+    now = datetime.now(timezone.utc)
+    with Session(db_engine) as session:
+        _seed_stories(session, [stored_story(story_id=1, published_at=now - timedelta(hours=2))])
+        session.commit()
+    main([])
+
+    import app.ranking.article_contribution as article_contribution
+    import app.ranking.cluster_confidence as cluster_confidence
+    import app.ranking.coverage as coverage
+    import app.ranking.newsworthiness as newsworthiness
+    import app.ranking.persistence as persistence
+    import app.ranking.syndication as syndication
+
+    calls = {"n": 0}
+    real = syndication.detect_syndication
+
+    def wrapped(*args, **kwargs):
+        calls["n"] += 1
+        return real(*args, **kwargs)
+
+    for module in (
+        article_contribution, cluster_confidence, coverage, newsworthiness, persistence, syndication,
+    ):
+        monkeypatch.setattr(module, "detect_syndication", wrapped)
+    queries = []
+
+    def record(conn, cursor, statement, parameters, context, executemany):
+        queries.append(statement)
+
+    event.listen(db_engine, "before_cursor_execute", record)
+    try:
+        main([])
+    finally:
+        event.remove(db_engine, "before_cursor_execute", record)
+    observed = "\n".join(queries).lower()
+    assert calls["n"] == 0
+    assert re.search(r"\bcontent\b", observed) is None
+    assert re.search(r"\bembedding\b", observed) is None
+    with Session(db_engine) as session:
+        runs = session.scalars(select(RankingRun).order_by(RankingRun.id)).all()
+        assert [run.full_rescore for run in runs] == [True, False]
+        assert (runs[1].scored_count, runs[1].skipped_count) == (1, 0)
+        current = session.scalars(
+            select(StoryRank).where(StoryRank.ranking_run_id == runs[1].id, StoryRank.story_id == 1)
+        ).one()
+        story = session.scalars(
+            select(Story).where(Story.id == 1).options(
+                selectinload(Story.memberships)
+                .selectinload(StoryArticle.article)
+                .selectinload(Article.news_provider)
+            )
+        ).one()
+        config = resolve_ranking_config(RankingConfig.model_validate(runs[1].config))
+        full = explain_cluster_ranking(
+            prepare_story(story, runs[1].evaluated_at, config), runs[1].evaluated_at, config,
+        )
+        assert current.score == pytest.approx(full.result.score, abs=1e-6, rel=1e-6)
+        assert current.rank_category == full.freshness.category
+        assert "coverage_score" in current.rank_components
