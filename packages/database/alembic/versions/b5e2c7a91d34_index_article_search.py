@@ -1,7 +1,7 @@
 """Index articles for the web app's hybrid search (/iskanje).
 
 Revision ID: b5e2c7a91d34
-Revises: 4e18b1c9276a
+Revises: c1d7a4e82f56
 
 Expression indexes only, no new columns. The web app's queries repeat these
 exact expressions (agora-web-app app/lib/services/search.ts); change both
@@ -24,7 +24,7 @@ concurrent build leaves an invalid index: drop it by hand and re-run.
 from alembic import op
 
 revision = "b5e2c7a91d34"
-down_revision = "4e18b1c9276a"
+down_revision = "c1d7a4e82f56"
 branch_labels = None
 depends_on = None
 
