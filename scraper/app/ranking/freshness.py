@@ -1,6 +1,7 @@
 """Decay events from meaningful reporting, with category-specific half-lives."""
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+from math import log2
 from typing import Annotated, Literal
 
 from pydantic import AwareDatetime, Field, field_validator
@@ -9,7 +10,7 @@ from app.ranking.article_contribution import score_article_contribution
 from app.ranking.contracts import ContractModel, RankableCluster, RankingConfig
 
 
-ALGORITHM_VERSION = "freshness-v1"
+ALGORITHM_VERSION = "freshness-v2"
 PositiveHours = Annotated[float, Field(gt=0.0, allow_inf_nan=False)]
 _DEFAULT_CATEGORY_HALF_LIVES = {
     "politika": 24.0,
@@ -33,6 +34,13 @@ class FreshnessConfig(ContractModel):
     )
     minimum_novelty: float = Field(default=0.5, gt=0.0, le=1.0)
     minimum_new_text_fraction: float = Field(default=0.2, gt=0.0, le=1.0)
+    # Share of the freshness lost since the previous anchor that one meaningful
+    # development wins back. 1 restarts the clock at the development.
+    refresh_fraction: float = Field(default=1.0, gt=0.0, le=1.0)
+    # Story-age backstop. Off when None. After the grace period, freshness can
+    # be at most 2 ** (-(story_age - grace) / max_age_half_life_hours).
+    max_age_grace_hours: float | None = Field(default=None, ge=0.0, allow_inf_nan=False)
+    max_age_half_life_hours: PositiveHours = 24.0
 
     @field_validator("category_half_lives_hours")
     @classmethod
@@ -44,6 +52,26 @@ class FreshnessConfig(ContractModel):
                 raise ValueError("category keys must be non-empty and unique after normalization")
             canonical[key] = hours
         return {**_DEFAULT_CATEGORY_HALF_LIVES, **canonical}
+
+
+def max_age_cap(
+    first_report_at: datetime | None, evaluated_at: datetime, policy: FreshnessConfig,
+) -> float | None:
+    """Upper bound on freshness from the story's age, or None when the backstop is off."""
+    if policy.max_age_grace_hours is None or first_report_at is None:
+        return None
+    story_age_hours = (evaluated_at - first_report_at).total_seconds() / 3600.0
+    over = story_age_hours - policy.max_age_grace_hours
+    return 1.0 if over <= 0.0 else 2.0 ** (-over / policy.max_age_half_life_hours)
+
+
+def _partial_refresh(
+    anchor: datetime, published_at: datetime, half_life: float, fraction: float,
+) -> datetime:
+    """Anchor whose decay at ``published_at`` recovers ``fraction`` of the lost freshness."""
+    before = 2.0 ** (-(published_at - anchor).total_seconds() / 3600.0 / half_life)
+    after = before + fraction * (1.0 - before)
+    return published_at - timedelta(hours=-half_life * log2(after))
 
 
 class ArticleFreshnessDecision(ContractModel):
@@ -68,6 +96,8 @@ class FreshnessResult(ContractModel):
     last_meaningful_update_at: AwareDatetime | None
     latest_meaningful_article_id: int | None = Field(default=None, gt=0)
     decay_started_at: AwareDatetime | None
+    first_report_at: AwareDatetime | None = None
+    max_age_cap: float | None = Field(default=None, ge=0.0, le=1.0)
     anchor_basis: Literal[
         "initial_report", "meaningful_development", "event_creation_fallback",
         "first_report_fallback", "unavailable",
@@ -91,6 +121,12 @@ def score_freshness(
     Publication time is the proxy for a development's time. First-seen and generic
     cluster changed_at timestamps never refresh the event. A fallback anchor is
     explicitly distinguished from a confirmed meaningful update.
+
+    With ``refresh_fraction`` below 1, a later development recovers only that
+    share of the freshness lost since the previous anchor, so an old story with
+    one new report does not score like a new event. ``decay_started_at`` is then
+    the effective anchor, not a publication time. The optional story-age
+    backstop caps freshness by time since the first eligible report.
     """
     policy = FreshnessConfig.model_validate(config.parameters.get("freshness", {}))
     contributions = score_article_contribution(cluster, evaluated_at, config)
@@ -148,7 +184,12 @@ def score_freshness(
         else:
             qualifies, reason = True, "meaningful_development"
         if qualifies:
-            anchor = latest_time = published_at
+            if (reason == "meaningful_development" and anchor is not None
+                    and policy.refresh_fraction < 1.0 and published_at > anchor):
+                anchor = _partial_refresh(anchor, published_at, half_life, policy.refresh_fraction)
+            else:
+                anchor = published_at
+            latest_time = published_at
             latest_id = article.article_id
             basis = reason
         decisions.append(ArticleFreshnessDecision(
@@ -159,11 +200,17 @@ def score_freshness(
 
     age_hours = (evaluated_at - anchor).total_seconds() / 3600.0 if anchor is not None else None
     freshness = 2.0 ** (-age_hours / half_life) if age_hours is not None else 0.0
+    first_report_at = min((articles[item.article_id].published_at.astimezone(timezone.utc)
+                           for item in contributions.articles), default=None)
+    cap = max_age_cap(first_report_at, evaluated_at, policy)
+    if cap is not None:
+        freshness = min(freshness, cap)
     return FreshnessResult(
         cluster_id=cluster.cluster_id, category=category, category_half_life_hours=half_life,
         used_default_half_life=default_half_life, freshness_score=freshness, age_hours=age_hours,
         last_meaningful_update_at=latest_time, latest_meaningful_article_id=latest_id,
-        decay_started_at=anchor, anchor_basis=basis, articles=tuple(decisions),
+        decay_started_at=anchor, first_report_at=first_report_at, max_age_cap=cap,
+        anchor_basis=basis, articles=tuple(decisions),
         excluded_article_ids=contributions.excluded_article_ids,
         config_version=config.version,
         article_contribution_algorithm_version=contributions.algorithm_version,

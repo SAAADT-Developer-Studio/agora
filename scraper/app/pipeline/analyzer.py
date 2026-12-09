@@ -7,6 +7,9 @@ from app.providers.news_provider import ExtractedArticle, ArticleMetadata
 from app.utils.llm_errors import log_llm_exceptions
 from app import config
 
+# Caps a runaway completion. Measured successful replies: p50 176, p99 247, max 384.
+MAX_TOKENS = 1000
+
 
 class ArticleAnalysis(BaseModel):
     """Structured output for article analysis by LLM."""
@@ -19,7 +22,8 @@ class ArticleAnalysis(BaseModel):
     stock_image_search: str = Field(
         description="A short, general concept in English suitable for finding a relevant "
         "stock image. Avoid specific people, places, brands, or details. "
-        "Example: 'business meeting', 'summer landscape', 'voting'."
+        "Example: 'business meeting', 'summer landscape', 'voting'. "
+        "For articles about minors, choose an object or an empty setting such as 'empty classroom'."
     )
     is_paywalled: bool = Field(
         description=(
@@ -28,6 +32,14 @@ class ArticleAnalysis(BaseModel):
             "fully visible, or just urges you to subscribe."
         )
     )
+    mentions_minors: bool | None = Field(
+        default=None,
+        strict=True,
+        description=(
+            "Whether the article discusses anyone under 18, including unnamed minors. "
+            "Use null if the available text is too sparse to tell."
+        ),
+    )
 
 
 async def analyze_articles(
@@ -35,7 +47,7 @@ async def analyze_articles(
     extracted_articles: list[ExtractedArticle | None],
     base_model: BaseChatModel,
 ) -> list[ArticleAnalysis | None]:
-    model = base_model.with_structured_output(ArticleAnalysis)
+    model = base_model.bind(max_tokens=MAX_TOKENS).with_structured_output(ArticleAnalysis)
 
     inputs: list[LanguageModelInput] = []
     for article_metadata, extracted_article in zip(article_metadatas, extracted_articles):
@@ -58,6 +70,9 @@ async def analyze_articles(
             "Rank superflous content, like the horoscopes lower, and more important content, like controversial politics, crime, economics or local news higher.\n"
             f"{", ".join(category.key for category in config.CATEGORIES)} \n"
             f"Use only the provided categories, do not make up new ones.\n"
+            "Set mentions_minors to true if the article discusses anyone under 18, including "
+            "unnamed people and groups such as schoolchildren. Set it to true when the text "
+            "reasonably suggests someone may be under 18.\n"
             f"Title: {article_metadata.title}\n"
             f"Published at: {article_metadata.published_at}\n"
             f"{summary}\n"

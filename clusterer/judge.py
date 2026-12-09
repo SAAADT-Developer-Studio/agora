@@ -16,6 +16,7 @@ from .assign import (
 )
 
 MODEL = llm.MODEL
+JUDGE_MAX_TOKENS = 128
 
 # Two stories merge on the same relations an article joins on: a development
 # that seeded its own story belongs with the story it develops.
@@ -161,7 +162,7 @@ def story_relation(
 
 
 def default_complete(response_format: dict) -> llm.Complete:
-    return lambda prompt: llm.chat(prompt, response_format=response_format).content
+    return lambda prompt: llm.chat(prompt, response_format=response_format, max_tokens=JUDGE_MAX_TOKENS).content
 
 
 def _ask(prompt: str, response_format: dict, complete: llm.Complete | None) -> str | None:

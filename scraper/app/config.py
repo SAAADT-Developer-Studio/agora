@@ -33,6 +33,27 @@ OPENROUTER_BASE_URL = os.getenv("OPENROUTER_BASE_URL", "https://openrouter.ai/ap
 DATABASE_URL = ensure_env_var("DATABASE_URL")
 PEXELS_API_KEY = ensure_env_var("PEXELS_API_KEY")
 
+_TRUE_VALUES = {"1", "true", "yes", "on"}
+_FALSE_VALUES = {"0", "false", "no", "off"}
+
+
+def parse_bool_env(name: str, *, default: bool = False) -> bool:
+    """Read a boolean environment variable. Unset or blank uses ``default``."""
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    value = raw.strip().lower()
+    if value in _TRUE_VALUES:
+        return True
+    if value in _FALSE_VALUES:
+        return False
+    raise ValueError(f"'{name}' must be true or false (also 1/0, yes/no, on/off), got {raw!r}.")
+
+
+# Old cluster_v2 pass inside this scraper. Off unless the deploy config says so.
+# The story clusterer is a separate service and does not read this flag.
+LEGACY_CLUSTERING_ENABLED = parse_bool_env("LEGACY_CLUSTERING_ENABLED", default=False)
+
 
 @dataclass
 class Category:

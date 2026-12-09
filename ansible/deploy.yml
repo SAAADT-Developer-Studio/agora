@@ -19,6 +19,10 @@
       OPENAI_API_KEY: "{{ lookup('env', 'OPENAI_API_KEY') }}"
       DATABASE_URL: "{{ lookup('env', 'DATABASE_URL') }}"
       PEXELS_API_KEY: "{{ lookup('env', 'PEXELS_API_KEY') }}"
+      # Old cluster_v2 pass. Unset or blank stays false in the server .env.
+      # Set the GitHub Actions variable LEGACY_CLUSTERING_ENABLED=true and
+      # redeploy to turn it back on. The clusterer service does not read it.
+      LEGACY_CLUSTERING_ENABLED: "{{ lookup('env', 'LEGACY_CLUSTERING_ENABLED') | default('false', true) }}"
       # Grafana Alloy configuration
       GRAFANA_LOKI_URL: "{{ lookup('env', 'GRAFANA_LOKI_URL') }}"
       GRAFANA_LOKI_USERNAME: "{{ lookup('env', 'GRAFANA_LOKI_USERNAME') }}"
@@ -88,14 +92,17 @@
         mode: "0644"
         content: |
           [Unit]
-          Description=Score the latest production clustering run and expire older ranking data
+          Description=Record observation-only ranking scores for recent stories
           Requires=docker.service
           After=docker.service network-online.target
 
           [Service]
           Type=oneshot
           WorkingDirectory={{ project_dir }}
-          ExecStart=/usr/bin/docker compose run --rm --no-deps -T --name agora-ranking scraper timeout --signal=TERM --kill-after=30s 25m python3 -u -m scripts.rank_clusters --days 30
+          # ranking.yaml is baked into the image and passed below (version recommended-v3).
+          # A missing file is logged and the job falls back to hardcoded defaults.
+          # An invalid file fails this oneshot.
+          ExecStart=/usr/bin/docker compose run --rm --no-deps -T --name agora-ranking scraper timeout --signal=TERM --kill-after=30s 25m python3 -u -m scripts.rank_clusters --days 14 --config /app/scraper/config/ranking.yaml
           ExecStopPost=-/usr/bin/docker rm -f agora-ranking
           TimeoutStartSec=27min
           TimeoutStopSec=45s
@@ -108,7 +115,7 @@
         mode: "0644"
         content: |
           [Unit]
-          Description=Rank clusters every 30 minutes
+          Description=Record story ranking observations every 30 minutes
 
           [Timer]
           OnCalendar=*-*-* *:00,30:00 UTC

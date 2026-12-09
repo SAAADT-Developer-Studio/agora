@@ -12,6 +12,7 @@ from sqlalchemy import (
     CheckConstraint,
     Enum,
     Index,
+    Text,
     text,
 )
 from sqlalchemy.dialects.postgresql import ARRAY, JSONB
@@ -87,6 +88,27 @@ class Article(Base):
 
     __table_args__ = (
         Index("ix_article_published_at_news_provider_key", "published_at", "news_provider_key"),
+        # agora-web-app /iskanje. Expressions as Postgres reflects them, so
+        # `alembic check` sees no change; the web app's queries repeat them.
+        Index(
+            "ix_article_search_tsv_folded",
+            text(
+                "to_tsvector('simple'::regconfig, translate((title::text || ' '::text) "
+                "|| COALESCE(summary, ''::character varying)::text, "
+                "'čšžćđČŠŽĆĐ'::text, 'cszcdCSZCD'::text))"
+            ),
+            postgresql_using="gin",
+            postgresql_where=text("published_at >= '2026-09-01 00:00:00+00'::timestamp with time zone"),
+        ),
+        Index(
+            "ix_article_embedding_hnsw",
+            text("(embedding::halfvec(768)) halfvec_cosine_ops"),
+            postgresql_using="hnsw",
+            postgresql_where=text(
+                "published_at >= '2026-09-01 00:00:00+00'::timestamp with time zone "
+                "AND array_length(embedding, 1) = 768"
+            ),
+        ),
     )
 
     def __repr__(self):
@@ -168,6 +190,18 @@ class RankingRun(Base):
     skipped_count: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
     failed_cluster_id: Mapped[Optional[int]] = mapped_column(Integer, default=None)
     error: Mapped[Optional[str]] = mapped_column(String, default=None)
+    # Historical rows scored HDBSCAN snapshots. Story observations set "story".
+    # The server default labels rows that already existed when the column was added.
+    source: Mapped[str] = mapped_column(
+        String, default="cluster", server_default=text("'cluster'")
+    )
+    failed_story_id: Mapped[Optional[int]] = mapped_column(Integer, default=None)
+    # True when this run fully rescored every story. Incremental runs leave it
+    # false so the next run can tell a daily full sweep from a story that was
+    # rescored on its own because its inputs changed.
+    full_rescore: Mapped[bool] = mapped_column(
+        Boolean, default=False, server_default=text("false")
+    )
 
     __table_args__ = (
         Index("ix_ranking_run_started_at", "started_at"),
@@ -180,7 +214,82 @@ class RankingRun(Base):
             "scored_count >= 0 AND expired_count >= 0 AND skipped_count >= 0",
             name="ck_ranking_run_counts",
         ),
+        CheckConstraint(
+            "source IN ('cluster', 'story')",
+            name="ck_ranking_run_source",
+        ),
     )
+
+
+# story_rank rows that still store a component summary. The slim's WHERE must
+# use this exact text: a bind in its place makes the planner ignore the
+# partial index and read every observation for the story.
+STORY_RANK_UNRETAINED = "(rank_components ->> 'retained') IS DISTINCT FROM 'score'"
+
+
+class StoryRank(Base):
+    """Observation-only score for one story in one ranking run.
+
+    Keyed by the run and the story so a later run appends a new row. Nothing
+    in the feed, the clusterer, or the story row reads this table. The latest
+    row for a story keeps the component summary. The save reduces only the
+    previous row for that story to ``{"retained": "score"}``. Rows older than
+    the retention window are deleted by the ranking job, which also removes
+    the finished ``source='story'`` runs those rows belonged to.
+    """
+
+    __tablename__ = "story_rank"
+
+    ranking_run_id: Mapped[int] = mapped_column(
+        ForeignKey(
+            "ranking_run.id", ondelete="CASCADE", name="story_rank_ranking_run_id_fkey",
+        ),
+        primary_key=True,
+    )
+    story_id: Mapped[int] = mapped_column(
+        ForeignKey("story.id", ondelete="CASCADE", name="story_rank_story_id_fkey"),
+        primary_key=True,
+    )
+    score: Mapped[float] = mapped_column(Float)
+    ranked_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    rank_version: Mapped[str] = mapped_column(String)
+    rank_components: Mapped[dict] = mapped_column(JSONB)
+    rank_category: Mapped[Optional[str]] = mapped_column(String, default=None)
+
+    __table_args__ = (
+        CheckConstraint("score BETWEEN 0 AND 1", name="ck_story_rank_score"),
+        Index("ix_story_rank_story_id", "story_id"),
+        Index("ix_story_rank_ranked_at", "ranked_at"),
+        # Rows still holding a component summary, newest run first. The slim
+        # updates one of these per story; score-only history stays out of it.
+        Index(
+            "ix_story_rank_unretained",
+            "story_id",
+            "ranking_run_id",
+            postgresql_where=text(STORY_RANK_UNRETAINED),
+        ),
+    )
+
+
+class StoryRankState(Base):
+    """Inputs and stable score pieces from the last time a story was scored.
+
+    One row per story. The ranking job reads it to decide whether the next
+    observation can recompute time decay or must score the story again. It is
+    not a feed input. ``story_rank`` remains the observation history.
+    """
+
+    __tablename__ = "story_rank_state"
+
+    story_id: Mapped[int] = mapped_column(
+        ForeignKey("story.id", ondelete="CASCADE", name="story_rank_state_story_id_fkey"),
+        primary_key=True,
+    )
+    scored_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    input_fingerprint: Mapped[str] = mapped_column(String)
+    config_fingerprint: Mapped[str] = mapped_column(String)
+    algorithm_stamp: Mapped[str] = mapped_column(String)
+    components: Mapped[dict] = mapped_column(JSONB)
 
 
 # Clusters the ranking expiry sweep still has to visit. A stored 0 with
@@ -370,6 +479,17 @@ class Story(Base):
         return f"<Story(id={self.id}, title={self.title})>"
 
 
+class StoryLike(Base):
+    """One active Utrinki like per story and anonymous reader."""
+
+    __tablename__ = "story_like"
+
+    story_id: Mapped[int] = mapped_column(
+        ForeignKey("story.id", ondelete="CASCADE"), primary_key=True
+    )
+    reader_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True)
+
+
 class StorySummary(Base):
     """Generated headline and key-point bullets for a story.
 
@@ -443,6 +563,61 @@ class StoryArticle(Base):
         )
 
 
+CLANEK_RESOLUTIONS = ("one_story", "majority", "no_story")
+
+
+class ClanekStoryMap(Base):
+    """Where an old ``/<category>/clanek/<slug>`` page should send readers.
+
+    One row per ``cluster_v2`` row, written by ``scripts.map_clanek_stories``.
+    The web app reads it to 301 legacy cluster pages to ``/zgodba/<story_id>``.
+    ``cluster_id`` has no foreign key, so a later purge of ``cluster_v2`` keeps
+    the decision. ``story_id`` is the story holding most of the cluster's
+    articles; it can point at a story merged since, so readers follow
+    ``story.merged_into_story_id``. ``no_story`` rows send readers to
+    ``category`` instead. Nothing deletes stories today; if one is, its rows
+    keep their resolution with a NULL ``story_id``, so readers must treat a
+    NULL ``story_id`` as ``no_story`` until the script runs again.
+    """
+
+    __tablename__ = "clanek_story_map"
+
+    cluster_id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=False)
+    slug: Mapped[Optional[str]] = mapped_column(String)
+    story_id: Mapped[Optional[int]] = mapped_column(ForeignKey("story.id", ondelete="SET NULL"))
+    resolution: Mapped[str] = mapped_column(String)
+    cluster_article_count: Mapped[int] = mapped_column(Integer)
+    mapped_article_count: Mapped[int] = mapped_column(Integer)
+    story_count: Mapped[int] = mapped_column(Integer)
+    # Articles of the cluster in story_id; with cluster_article_count it gives
+    # the majority share, so readers can require a minimum.
+    top_story_article_count: Mapped[int] = mapped_column(Integer)
+    # The cluster's own category: the first valid key scanning its articles
+    # newest first, as the web app's clusterOwnCategory picks it.
+    category: Mapped[Optional[str]] = mapped_column(String)
+    newest_article_published_at: Mapped[Optional[datetime]] = mapped_column(
+        DateTime(timezone=True)
+    )
+    decided_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=text("now()"), init=False
+    )
+
+    __table_args__ = (
+        UniqueConstraint("slug", name="uq_clanek_story_map_slug"),
+        CheckConstraint(
+            "resolution IN ('one_story', 'majority', 'no_story')",
+            name="ck_clanek_story_map_resolution",
+        ),
+        Index("ix_clanek_story_map_story_id", "story_id"),
+    )
+
+    def __repr__(self):
+        return (
+            f"<ClanekStoryMap(cluster_id={self.cluster_id}, story_id={self.story_id}, "
+            f"resolution={self.resolution})>"
+        )
+
+
 class SocialPlatform(str, enum.Enum):
     """Enum for social media platforms"""
 
@@ -496,6 +671,41 @@ class ArticleSocialPost(Base):
 
     def __repr__(self):
         return f"<ArticleSocialPost(id={self.id}, article_id={self.article_id}, social_post_id={self.social_post_id})>"
+
+
+FEEDBACK_KINDS = ("idea", "issue", "rating", "other")
+
+
+class Feedback(Base):
+    """A message a reader sent through the form on vidik.si/kontakt.
+
+    Written only by the web app. ``user_id`` is the reader's anonymous browser
+    id (the one votes carry), with no foreign key: there is no user table.
+    ``page_path`` is the same-site page the reader came from, when known.
+    """
+
+    __tablename__ = "feedback"
+
+    id: Mapped[int] = mapped_column(primary_key=True, init=False)
+    kind: Mapped[str] = mapped_column(String)
+    message: Mapped[str] = mapped_column(Text)
+    email: Mapped[Optional[str]] = mapped_column(String, default=None)
+    page_path: Mapped[Optional[str]] = mapped_column(String, default=None)
+    user_id: Mapped[Optional[uuid.UUID]] = mapped_column(UUID(as_uuid=True), default=None)
+    user_agent: Mapped[Optional[str]] = mapped_column(String, default=None)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=text("now()"), init=False
+    )
+
+    __table_args__ = (
+        CheckConstraint(
+            "kind IN ('idea', 'issue', 'rating', 'other')",
+            name="ck_feedback_kind",
+        ),
+    )
+
+    def __repr__(self):
+        return f"<Feedback(id={self.id}, kind={self.kind})>"
 
 
 _database_url = os.getenv("DATABASE_URL")

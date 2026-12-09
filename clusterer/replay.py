@@ -42,7 +42,7 @@ import numpy as np
 
 from . import assign, llm
 from .assign import COSINE, LLM, SEED, Assignment
-from .judge import CHOICE_FORMAT, RELATION_FORMAT, choose_story, story_relation
+from .judge import CHOICE_FORMAT, JUDGE_MAX_TOKENS, RELATION_FORMAT, choose_story, story_relation
 from .pipeline import WINDOW_DAYS, MergeMemory, Models, load_index, run_batch
 from .summary import RESPONSE_FORMAT as SUMMARY_FORMAT
 from .summary import ArticleExcerpt, Brief, Bullet, refresh_brief
@@ -367,8 +367,8 @@ def cached_models(cache: LLMCache, *, summaries: bool = True) -> Models:
 
     The judge then sees only members, never a headline or bullets.
     """
-    choice = cache.completer("judge", CHOICE_FORMAT)
-    relation = cache.completer("merge", RELATION_FORMAT)
+    choice = cache.completer("judge", CHOICE_FORMAT, JUDGE_MAX_TOKENS)
+    relation = cache.completer("merge", RELATION_FORMAT, JUDGE_MAX_TOKENS)
     brief = cache.completer("summary", SUMMARY_FORMAT, SUMMARY_MAX_TOKENS)
     return Models(
         judge=partial(choose_story, complete=choice),
@@ -488,10 +488,14 @@ class _Row:
 # --- replay -----------------------------------------------------------------
 
 
-def _run_slot(at: datetime) -> datetime:
-    epoch = at.timestamp()
+def _run_slot(article: Article) -> datetime:
     step = RUN_EVERY.total_seconds()
-    return datetime.fromtimestamp(math.ceil(epoch / step) * step, tz=timezone.utc)
+    if article.prod_assigned_at is not None:
+        # Memberships are written during the batch, after its scheduled start.
+        slot = math.floor(article.prod_assigned_at.timestamp() / step)
+    else:
+        slot = math.ceil(article.published_at.timestamp() / step)
+    return datetime.fromtimestamp(slot * step, tz=timezone.utc)
 
 
 def replay(dataset: Dataset, models: Models) -> MemoryStore:
@@ -510,7 +514,7 @@ def replay(dataset: Dataset, models: Models) -> MemoryStore:
     # and ingestion lag match what production saw.
     slots: dict[datetime, list[Article]] = defaultdict(list)
     for article in dataset.window:
-        slots[_run_slot(article.prod_assigned_at or article.published_at)].append(article)
+        slots[_run_slot(article)].append(article)
     memory = MergeMemory()
     pending: list[Article] = []
     for now in sorted(slots):
@@ -871,7 +875,8 @@ def main(argv: Sequence[str] | None = None) -> None:
     if args.command == "export":
         if not args.database_url:
             parser.error("--database-url or REPLAY_DATABASE_URL is required")
-        start = datetime.fromisoformat(args.start).replace(tzinfo=timezone.utc)
+        start = datetime.fromisoformat(args.start)
+        start = start.astimezone(timezone.utc) if start.tzinfo else start.replace(tzinfo=timezone.utc)
         dataset = export(args.database_url, start, start + timedelta(hours=args.hours))
         path = save_dataset(dataset, args.out)
         print(

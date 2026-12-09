@@ -1,4 +1,8 @@
-"""Score one clustering run and isolate a bad cluster from the rest of the batch."""
+"""Score one page of stories, or one legacy cluster, and isolate a bad row.
+
+The scheduled job scores stories. Cluster helpers remain for the older
+observation adapter and are not called by that job.
+"""
 
 from datetime import datetime
 import logging
@@ -40,6 +44,72 @@ def score_cluster(
             return apply()
     except Exception as exc:
         logging.exception("Skipping cluster %s: %s", cluster.id, exc)
+        return "skipped"
+
+
+def score_story(
+    story, evaluated_at: datetime, config: RankingConfig, *,
+    dry_run: bool = False, ranking_run_id: int | None = None,
+    decision=None,
+) -> str:
+    """Score one story into story_rank. Return ``scored``, ``duplicate``, or ``skipped``.
+
+    Empty and merged stories are skipped. Validation failures are logged and
+    skipped. A story already stored for this run is ``duplicate`` and is not
+    counted as a skip. A database error rolls back only this story's
+    savepoint. The story row itself is not updated.
+
+    ``decision`` chooses a full score or a cheap time update. A full score
+    that carries a fingerprint also stores the incremental state in the same
+    savepoint, so a rollback drops the observation and the state together.
+    """
+    session = object_session(story)
+
+    def apply() -> str:
+        if story.merged_into_story_id is not None:
+            logging.warning("Skipping merged story %s", story.id)
+            return "skipped"
+        if not story.memberships:
+            logging.warning("Skipping empty story %s", story.id)
+            return "skipped"
+        cheap = decision is not None and decision.mode == "cheap"
+        if cheap:
+            saved = persistence.save_incremental_observation(
+                story, evaluated_at, config, decision.components,
+                dry_run=dry_run, ranking_run_id=ranking_run_id,
+            )
+        else:
+            saved = persistence.rank_and_save_story(
+                story, evaluated_at, config, dry_run=dry_run, ranking_run_id=ranking_run_id,
+            )
+        if saved is None:
+            return "duplicate"
+        if (
+            not dry_run
+            and session is not None
+            and decision is not None
+            and decision.fingerprint is not None
+            and ranking_run_id is not None
+        ):
+            components = decision.components if cheap else persistence.story_score_state(saved)
+            persistence.upsert_story_rank_state(
+                session,
+                story_id=story.id,
+                scored_at=evaluated_at,
+                input_fingerprint=decision.fingerprint,
+                config_fingerprint=decision.config_fingerprint,
+                algorithm_stamp=decision.algorithm_stamp,
+                components=components,
+            )
+        return "scored"
+
+    try:
+        if session is None:
+            return apply()
+        with session.begin_nested():
+            return apply()
+    except Exception as exc:
+        logging.exception("Skipping story %s: %s", story.id, exc)
         return "skipped"
 
 

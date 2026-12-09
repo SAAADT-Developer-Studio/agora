@@ -51,6 +51,7 @@ def test_no_llm_replay_joins_from_context_and_seeds_the_rest() -> None:
 
     store = replay(dataset, no_llm_models())
 
+    assert store.memberships[2].run_at == _START + timedelta(hours=1)
     assert store.memberships[2].story_id == 500
     assert store.memberships[3].story_id >= 100_000_000
     assert store.memberships[4].method == "seed"

@@ -1,6 +1,7 @@
 """OpenRouter chat call shared by the judge and the summary step."""
 
 import json
+import logging
 import os
 import urllib.error
 import urllib.request
@@ -63,7 +64,10 @@ def _post(api_key: str, body: dict) -> Reply:
     )
     with urllib.request.urlopen(request, timeout=_TIMEOUT_SECONDS) as response:
         payload = json.loads(response.read())
-    content = payload["choices"][0]["message"]["content"]
+    choice = payload["choices"][0]
+    if choice.get("finish_reason") == "length":
+        logging.getLogger(__name__).warning("Story completion truncated (finish_reason=length)")
+    content = choice["message"]["content"]
     if not isinstance(content, str):
         raise ValueError(f"expected string content, got {content!r}")
     usage = payload.get("usage") or {}
