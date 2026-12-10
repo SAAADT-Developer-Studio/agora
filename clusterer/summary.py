@@ -26,7 +26,7 @@ from datetime import datetime
 
 MODEL = "deepseek/deepseek-v4-flash"
 # Bump when the prompt or output shape changes, so rows can be compared.
-PROMPT_VERSION = 1
+PROMPT_VERSION = 2
 _TIMEOUT_SECONDS = 30
 # A headline and five short bullets in JSON. Caps a rambling completion.
 _MAX_TOKENS = 800
@@ -147,6 +147,10 @@ def build_prompt(chosen: Sequence[ArticleExcerpt], previous: Brief | None = None
         "",
         "Return a headline and key-point bullets.",
         "Headline: neutral, factual, and concise, under 100 characters.",
+        "In the headline and bullets, distinguish allegations and ongoing inquiries from findings."
+        " If wrongdoing is disputed or still under investigation, describe the allegation or"
+        " inquiry and preserve that uncertainty when revising an earlier headline."
+        " Report a confirmed finding directly when the articles establish it.",
         "Use natural capitalization: capitalize the first letter and proper names only.",
         "No clickbait, no questions, no exclamation marks.",
         (
