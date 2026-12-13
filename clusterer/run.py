@@ -1,7 +1,8 @@
 from datetime import datetime, timedelta, timezone
 import logging
 
-from database.schema import Story, StoryArticle, StorySummary
+from database.dedup import DedupArticle, DedupIndex
+from database.schema import ArticleDuplicate, Story, StoryArticle, StorySummary
 from database.unit_of_work import UnitOfWork, database_session
 
 from .assign import LLM, SEED, NeighborIndex, decide
@@ -34,6 +35,8 @@ def _assign_unassigned(uow: UnitOfWork) -> None:
     unassigned = uow.stories.get_unassigned_since(since)
 
     index = NeighborIndex()
+    dedup = DedupIndex()
+    story_dedup_articles: dict[int, list[DedupArticle]] = {}
     story_ids = list({row.story_id for row in assigned})
     stories = uow.stories.get_by_ids(story_ids)
     for row in assigned:
@@ -46,6 +49,19 @@ def _assign_unassigned(uow: UnitOfWork) -> None:
             published_at=row.published_at,
             is_seed=row.method == SEED,
         )
+        dedup_article = DedupArticle(
+            article_id=row.article_id,
+            url=row.url,
+            provider_key=row.news_provider_key,
+            title=row.title,
+            deck=row.deck,
+            summary=row.summary,
+            content=row.content,
+            embedding=row.embedding,
+            published_at=row.published_at,
+        )
+        dedup.add(dedup_article)
+        story_dedup_articles.setdefault(row.story_id, []).append(dedup_article)
     for story_id, stored in uow.stories.latest_summaries(story_ids).items():
         index.set_brief(
             story_id, stored.title, [bullet.text for bullet in bullets_from_json(stored.bullets)]
@@ -59,7 +75,42 @@ def _assign_unassigned(uow: UnitOfWork) -> None:
     seeded = 0
     cosine = 0
     llm = 0
+    duplicates = 0
+    suppressed: list[ArticleDuplicate] = []
     for article in unassigned:
+        dedup_candidate = DedupArticle(
+            article_id=article.id,
+            url=article.url,
+            provider_key=article.news_provider_key,
+            title=article.title,
+            deck=article.deck,
+            summary=article.summary,
+            content=article.content,
+            embedding=article.embedding,
+            published_at=article.published_at,
+        )
+        dup_match = dedup.find_duplicate(dedup_candidate)
+        if dup_match is not None and dup_match.canonical_article_id is not None:
+            logger.info(
+                "Skipping duplicate article %s (%s, sim=%.3f) [%s] -> canonical %s",
+                article.id,
+                dup_match.reason,
+                dup_match.similarity,
+                article.news_provider_key,
+                dup_match.canonical_article_id,
+            )
+            suppressed.append(
+                ArticleDuplicate(
+                    url=article.url,
+                    canonical_article_id=dup_match.canonical_article_id,
+                    news_provider_key=article.news_provider_key,
+                    reason=dup_match.reason,
+                    similarity=dup_match.similarity,
+                )
+            )
+            duplicates += 1
+            continue
+
         assignment = decide(
             article.embedding,
             index,
@@ -104,21 +155,82 @@ def _assign_unassigned(uow: UnitOfWork) -> None:
             published_at=article.published_at,
             is_seed=assignment.story_id is None,
         )
+        dedup.add(dedup_candidate)
+        story_dedup_articles.setdefault(story.id, []).append(dedup_candidate)
         changed.add(story.id)
         _refresh_summary(uow, story, index)
 
+    if suppressed:
+        uow.articles.record_duplicates(suppressed)
+
     logger.info(
-        "Assigned %d articles (%d seeded, %d cosine, %d llm)",
+        "Assigned %d articles (%d seeded, %d cosine, %d llm, %d duplicates skipped)",
         seeded + cosine + llm,
         seeded,
         cosine,
         llm,
+        duplicates,
     )
-    _merge_duplicates(uow, index, stories, changed)
+    _merge_duplicates(uow, index, stories, changed, story_dedup_articles)
+
+
+def _deduplicate_merged_members(
+    uow: UnitOfWork,
+    index: NeighborIndex,
+    keep_story_id: int,
+    drop_story_id: int,
+    story_dedup_articles: dict[int, list[DedupArticle]],
+) -> None:
+    """Remove any moved ``drop`` articles that duplicate a same-provider article in ``keep``."""
+    keep_articles = story_dedup_articles.setdefault(keep_story_id, [])
+    drop_articles = story_dedup_articles.pop(drop_story_id, [])
+    if not drop_articles:
+        return
+    keep_index = DedupIndex(keep_articles)
+    duplicate_ids: list[int] = []
+    duplicate_rows: list[ArticleDuplicate] = []
+    for moved in drop_articles:
+        match = keep_index.find_duplicate(moved)
+        if (
+            match is not None
+            and match.canonical_article_id is not None
+            and moved.article_id is not None
+        ):
+            logger.info(
+                "Removing duplicate article %s after merging story %s into %s (%s, sim=%.3f) -> canonical %s",
+                moved.article_id,
+                drop_story_id,
+                keep_story_id,
+                match.reason,
+                match.similarity,
+                match.canonical_article_id,
+            )
+            duplicate_ids.append(moved.article_id)
+            duplicate_rows.append(
+                ArticleDuplicate(
+                    url=moved.url,
+                    canonical_article_id=match.canonical_article_id,
+                    news_provider_key=moved.provider_key,
+                    reason=match.reason,
+                    similarity=match.similarity,
+                )
+            )
+            continue
+        keep_index.add(moved)
+        keep_articles.append(moved)
+
+    if duplicate_ids:
+        uow.stories.remove_memberships(duplicate_ids)
+        uow.articles.record_duplicates(duplicate_rows)
+        index.remove(set(duplicate_ids))
 
 
 def _merge_duplicates(
-    uow: UnitOfWork, index: NeighborIndex, stories: dict[int, Story], changed: set[int]
+    uow: UnitOfWork,
+    index: NeighborIndex,
+    stories: dict[int, Story],
+    changed: set[int],
+    story_dedup_articles: dict[int, list[DedupArticle]] | None = None,
 ) -> None:
     """Merge stories that cover the same event, e.g. after two seeds grew side by side.
 
@@ -142,6 +254,8 @@ def _merge_duplicates(
         drop = stories[pair.drop_story_id]
         uow.stories.merge(drop, keep)
         index.move(drop.id, keep.id)
+        if story_dedup_articles is not None:
+            _deduplicate_merged_members(uow, index, keep.id, drop.id, story_dedup_articles)
         merged.add(drop.id)
         logger.info(
             "Merged story %s into %s (centroid cosine %.3f)", drop.id, keep.id, pair.similarity

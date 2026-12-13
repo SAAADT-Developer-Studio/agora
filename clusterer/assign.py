@@ -239,6 +239,28 @@ class NeighborIndex:
             self._sums[to_story_id] = self._sums.get(to_story_id, 0) + moved
         self._briefs.pop(from_story_id, None)
 
+    def remove(self, article_ids: set[int]) -> None:
+        """Drop articles from the index and recompute affected story centroids."""
+        if not article_ids:
+            return
+        affected: set[int] = set()
+        kept: list[_Entry] = []
+        for entry in self._entries:
+            if entry.article_id in article_ids:
+                affected.add(entry.story_id)
+            else:
+                kept.append(entry)
+        if not affected:
+            return
+        self._entries = kept
+        for story_id in affected:
+            vectors = [entry.vector for entry in self._entries if entry.story_id == story_id]
+            if vectors:
+                self._sums[story_id] = sum(vectors)
+            else:
+                self._sums.pop(story_id, None)
+                self._briefs.pop(story_id, None)
+
 
 def decide(
     embedding: Sequence[float],

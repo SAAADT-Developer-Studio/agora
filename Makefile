@@ -1,5 +1,5 @@
 .PHONY: scraper scraper-dev test run migrate migrate-rev migrate-check \
-	rank-clusters map-clanek-stories export-ranking-sample export-articles sync-images clusterer clusterer-dev
+	rank-clusters map-clanek-stories deduplicate-stories export-ranking-sample export-articles sync-images clusterer clusterer-dev
 
 # All targets assume the repo root. One .venv lives here.
 
@@ -37,6 +37,10 @@ rank-clusters:
 # ARGS="--dry-run", "--keys-file urls.csv", "--limit 1000" (see the script docstring)
 map-clanek-stories:
 	uv run --package scraper --directory scraper python3 -m scripts.map_clanek_stories $(ARGS)
+
+# ARGS="--days 14 --dry-run" or "--all"
+deduplicate-stories:
+	uv run --package scraper --directory scraper python3 -m scripts.deduplicate_stories $(ARGS)
 
 export-ranking-sample: export-articles
 
