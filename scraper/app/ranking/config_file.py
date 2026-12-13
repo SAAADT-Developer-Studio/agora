@@ -58,7 +58,7 @@ def ranking_config_json_schema() -> dict:
                 "minLength": 1,
                 "description": (
                     "Label stored on ranking_run.config. "
-                    "The packaged file's version is recommended-v5."
+                    "The packaged file's version is recommended-v6."
                 ),
             },
             "parameters": {

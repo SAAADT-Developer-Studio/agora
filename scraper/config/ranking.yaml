@@ -1,11 +1,11 @@
 # Story ranking settings for the observation job (scripts.rank_clusters).
 # This file is the source of truth. The job reads it on every run.
-# Shape: {version, parameters}. version recommended-v5 is the deployed policy.
+# Shape: {version, parameters}. version recommended-v6 is the deployed policy.
 # A missing file is logged and the job falls back to hardcoded Python defaults.
 # An invalid file fails the run. See config/README.md.
 # vidik-backoffice PRs should edit only this file.
 
-version: recommended-v5
+version: recommended-v6
 
 parameters:
   # Per-article contribution weights, caps, and unknown-value fallbacks.
@@ -48,6 +48,10 @@ parameters:
     syndicated_publisher_weight: 0.15
     family_distribution_credit: 0.15
     family_distribution_decay: 0.5
+    # recommended-v6: a publisher's credit halves every 48h after its latest
+    # report (Python default null, i.e. lifetime breadth). Without it a weeks-old
+    # story kept coverage 0.94-0.99 from publishers that stopped covering it.
+    recency_half_life_hours: 48.0
 
   # Fallback used when a publisher has no authority score.
   publisher_authority:
@@ -69,9 +73,12 @@ parameters:
       tehnologija-znanost: 72.0
     minimum_novelty: 0.5
     minimum_new_text_fraction: 0.2
-    # recommended-v4: a development on an older story wins back only 30% of the
-    # freshness it lost, instead of restarting the clock (Python default is 1).
-    refresh_fraction: 0.3
+    # A development on an older story wins back only this share of the freshness
+    # it lost, instead of restarting the clock (Python default is 1).
+    # recommended-v4 used 0.3, which let a steady trickle of follow-ups hold a
+    # weeks-old story near 0.6. recommended-v6 uses 0.15; a real revival (many
+    # outlets at once) still recovers almost fully.
+    refresh_fraction: 0.15
     # recommended-v5: the story-age cap is off (null), as in the Python default.
     # recommended-v4 capped stories after 120h, which buried long-running stories
     # with heavy current coverage (e.g. a 16-day referendum story on voting day).

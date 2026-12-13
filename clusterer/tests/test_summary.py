@@ -19,7 +19,9 @@ from clusterer.summary import (
     parse_title,
     prompt_excerpts,
     refresh_brief,
+    restore_capitalization,
     should_refresh,
+    title_needs_repair,
 )
 
 NOW = datetime(2026, 10, 10, tzinfo=timezone.utc)
@@ -337,6 +339,116 @@ def test_http_error_does_not_escape_refresh(monkeypatch: pytest.MonkeyPatch) -> 
     monkeypatch.setattr(urllib.request, "urlopen", urlopen)
 
     assert refresh_brief([_excerpt(1, "Prvi naslov")], None) is None
+
+
+# Article texts like the ones behind the lowercased headlines seen live.
+REFERENCES = [
+    "Minister Logar želi višjo minimalno plačo",
+    "Po mnenju ministra Logarja bi morala minimalna plača rasti hitreje.",
+    "Finančni ministri EU so se sestali v Bruslju.",
+    "Na sestanku v Bruslju so ministri EU govorili o proračunu.",
+    "Svet RTV Slovenija je potrdil program. Direktorica RTV Slovenija je odstopila.",
+    "Vlada je sprejela spremembe ZIUrs. Novela ZIUrs uvaja nove ukrepe.",
+]
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("logar želi minimalno plačo dvigniti hitreje", "Logar želi minimalno plačo dvigniti hitreje"),
+        ("eu finančni ministri o proračunu", "EU finančni ministri o proračunu"),
+        ("V bruslju o proračunu za prihodnje leto", "V Bruslju o proračunu za prihodnje leto"),
+        ("Rtv slovenija dobila novo vodstvo", "RTV Slovenija dobila novo vodstvo"),
+        ("Vlada sprejela spremembe o ziurs", "Vlada sprejela spremembe o ZIUrs"),
+        (HEADLINE, HEADLINE),
+    ],
+)
+def test_restore_capitalization_repairs_names_from_the_articles(raw: str, expected: str) -> None:
+    assert restore_capitalization(raw, REFERENCES) == expected
+    assert restore_capitalization(expected, REFERENCES) == expected
+
+
+def test_restore_capitalization_never_lowercases_and_ignores_sentence_starts() -> None:
+    # "Minimalna" and "Vlada" are capitalized only at sentence starts, so they stay lowercase.
+    assert (
+        restore_capitalization("logar: minimalna plača in vlada", REFERENCES)
+        == "Logar: minimalna plača in vlada"
+    )
+    assert restore_capitalization("Logar in EU", ["logar in eu"]) == "Logar in EU"
+
+
+def test_restore_capitalization_keeps_a_word_the_articles_mostly_write_lowercase() -> None:
+    references = ["Pri tem Vlada ni sodelovala.", "Odločila je vlada.", "Kaj bo storila vlada."]
+    assert restore_capitalization("Odločitev vlada sprejela", references) == (
+        "Odločitev vlada sprejela"
+    )
+
+
+def test_restore_capitalization_capitalizes_the_first_letter_without_references() -> None:
+    assert restore_capitalization("«minimalna plača bo višja»") == "«Minimalna plača bo višja»"
+    assert restore_capitalization("2027: plače višje") == "2027: Plače višje"
+
+
+def test_title_needs_repair() -> None:
+    assert title_needs_repair("logar želi minimalno plačo", REFERENCES)
+    assert title_needs_repair("Rtv slovenija dobila vodstvo", REFERENCES)
+    assert not title_needs_repair("Logar želi minimalno plačo", REFERENCES)
+    assert not title_needs_repair(HEADLINE, REFERENCES)
+
+
+def test_parse_title_rejects_a_lowercase_start_it_cannot_see_repaired() -> None:
+    assert summary._is_usable_title("vlada zvišala minimalno plačo") is False
+    assert parse_title("vlada zvišala minimalno plačo") == "Vlada zvišala minimalno plačo"
+
+
+def test_parse_brief_repairs_a_lowercased_model_headline() -> None:
+    chosen = [_excerpt(1, REFERENCES[0]), _excerpt(2, "Drugi", summary=REFERENCES[1], hours=1)]
+    brief = parse_brief(_response(title="logar želi višjo minimalno plačo"), chosen)
+    assert brief is not None
+    assert brief.title == "Logar želi višjo minimalno plačo"
+
+
+def test_prompt_demands_sentence_case_and_exact_names() -> None:
+    prompt = build_prompt([_excerpt(1, "Prvi")])
+    assert "first word always starts with a capital letter" in prompt
+    assert "exactly as the articles do" in prompt
+
+
+def test_malformed_previous_headline_is_repaired_in_the_prompt_and_refreshed() -> None:
+    previous = Brief(
+        title="eu finančni ministri o proračunu",
+        bullets=(Bullet(text=FACT, article_ids=(1,)),),
+        lead_article_id=1,
+    )
+    excerpts = [
+        _excerpt(1, REFERENCES[2]),
+        _excerpt(2, "Drugi članek", summary=REFERENCES[3], hours=1),
+    ]
+    prompts: list[str] = []
+
+    def complete(prompt: str) -> str:
+        prompts.append(prompt)
+        # The model copies the stale headline word for word.
+        return _response(title="eu finančni ministri o proračunu")
+
+    # Two members is not a refresh threshold; only the broken headline triggers this call.
+    assert not should_refresh(previous, member_count=2, lead_article_id=1)
+    brief = refresh_brief(excerpts, previous, complete=complete)
+
+    assert len(prompts) == 1
+    assert "Headline: EU finančni ministri o proračunu" in prompts[0]
+    assert "capitalized wrongly" in prompts[0]
+    assert brief is not None
+    assert brief.title == "EU finančni ministri o proračunu"
+
+
+def test_well_capitalized_previous_headline_does_not_force_a_refresh() -> None:
+    def complete(_prompt: str) -> str:
+        raise AssertionError("should not regenerate")
+
+    excerpts = [_excerpt(1, "Prvi"), _excerpt(2, "Drugi", hours=1)]
+    assert refresh_brief(excerpts, PREVIOUS, complete=complete) is None
+    assert "capitalized wrongly" not in build_prompt(excerpts, PREVIOUS)
 
 
 def _replies(*replies: str):

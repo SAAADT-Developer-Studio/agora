@@ -1,7 +1,8 @@
-"""Publisher breadth with syndication discounts and diminishing returns."""
+"""Publisher breadth with syndication discounts, diminishing returns, and recency."""
 
 from collections import defaultdict
-from datetime import datetime
+from collections.abc import Iterable
+from datetime import datetime, timezone
 from math import expm1, fsum
 from typing import Literal
 
@@ -11,7 +12,7 @@ from app.ranking.contracts import ContractModel, RankableArticle, RankableCluste
 from app.ranking.syndication import SyndicatedFamily, detect_syndication
 
 
-ALGORITHM_VERSION = "coverage-v1"
+ALGORITHM_VERSION = "coverage-v2"
 CoverageBasis = Literal["independent", "family_representative", "syndicated", "unknown"]
 
 
@@ -23,6 +24,10 @@ class CoverageConfig(ContractModel):
     syndicated_publisher_weight: float = Field(default=0.15, ge=0.0, lt=1.0)
     family_distribution_credit: float = Field(default=0.15, ge=0.0, lt=1.0)
     family_distribution_decay: float = Field(default=0.5, gt=0.0, lt=1.0)
+    # Recency of breadth. Off when None. Otherwise each publisher's credit
+    # halves every this many hours since its latest report, so a story's
+    # breadth reflects who still covers it, not everyone who ever did.
+    recency_half_life_hours: float | None = Field(default=None, gt=0.0, allow_inf_nan=False)
 
     @model_validator(mode="after")
     def validate_weights(self) -> "CoverageConfig":
@@ -35,7 +40,12 @@ class PublisherCoverage(ContractModel):
     publisher_key: str = Field(min_length=1)
     article_ids: tuple[int, ...] = Field(min_length=1)
     basis: CoverageBasis
+    # Credit after recency decay; this is what the score sums.
     coverage_weight: float = Field(ge=0.0, le=1.0)
+    # Credit before recency decay, and the decay applied to it.
+    breadth_weight: float = Field(ge=0.0, le=1.0)
+    recency_factor: float = Field(default=1.0, ge=0.0, le=1.0)
+    latest_report_at: AwareDatetime
     syndication_family_ids: tuple[str, ...] = ()
 
 
@@ -53,6 +63,30 @@ class CoverageResult(ContractModel):
     evaluated_at: AwareDatetime
 
 
+def recency_factor(
+    latest_report_at: datetime, evaluated_at: datetime, policy: CoverageConfig,
+) -> float:
+    """Share of a publisher's credit left after its latest report, 1 when recency is off."""
+    if policy.recency_half_life_hours is None:
+        return 1.0
+    hours = max(0.0, (evaluated_at - latest_report_at).total_seconds() / 3600.0)
+    return 2.0 ** (-hours / policy.recency_half_life_hours)
+
+
+def coverage_score_from_facts(
+    facts: Iterable[tuple[float, datetime]], evaluated_at: datetime, policy: CoverageConfig,
+) -> tuple[float, float]:
+    """Effective publisher count and coverage score from (breadth weight, latest report) facts.
+
+    The full scorer and the incremental cheap path both use this, so a stored
+    story decays exactly like a freshly scored one.
+    """
+    effective = fsum(
+        weight * recency_factor(latest, evaluated_at, policy) for weight, latest in facts
+    )
+    return effective, min(1.0, max(0.0, -expm1(-effective / policy.normalization_scale)))
+
+
 def score_coverage(
     cluster: RankableCluster,
     evaluated_at: datetime,
@@ -64,6 +98,10 @@ def score_coverage(
     case-insensitive publisher receives at most one unit across all its reports.
     Unknown reports cannot increase credit for a known syndicated publisher;
     genuinely independent writing can upgrade it to full credit.
+
+    With ``recency_half_life_hours`` set, each publisher's credit decays from
+    its latest eligible report, so a story nobody has written about for days
+    loses breadth even though its lifetime publisher count never shrinks.
     """
     policy = CoverageConfig.model_validate(config.parameters.get("coverage", {}))
     detection = detect_syndication(cluster, evaluated_at, config)
@@ -129,12 +167,24 @@ def score_coverage(
             # distribution allowance or receive any additional credit.
             weights[publisher] = max(weights[publisher], allowance)
 
+    evaluated_at = detection.evaluated_at
+    latest = {
+        publisher: max(article.published_at for article in reports).astimezone(timezone.utc)
+        for publisher, reports in by_publisher.items()
+    }
+    recency = {
+        publisher: recency_factor(latest[publisher], evaluated_at, policy)
+        for publisher in by_publisher
+    }
     publishers = tuple(
         PublisherCoverage(
             publisher_key=publisher,
             article_ids=tuple(sorted(article.article_id for article in by_publisher[publisher])),
             basis=bases[publisher],
-            coverage_weight=weights[publisher],
+            coverage_weight=weights[publisher] * recency[publisher],
+            breadth_weight=weights[publisher],
+            recency_factor=recency[publisher],
+            latest_report_at=latest[publisher],
             syndication_family_ids=tuple(sorted({
                 outcomes[article.article_id].family_id
                 for article in by_publisher[publisher]
@@ -143,13 +193,16 @@ def score_coverage(
         )
         for publisher in sorted(by_publisher)
     )
-    effective_count = fsum(publisher.coverage_weight for publisher in publishers)
+    effective_count, coverage = coverage_score_from_facts(
+        ((publisher.breadth_weight, publisher.latest_report_at) for publisher in publishers),
+        evaluated_at, policy,
+    )
     return CoverageResult(
         cluster_id=cluster.cluster_id, publishers=publishers,
         distinct_publisher_count=len(publishers), effective_publisher_count=effective_count,
-        coverage_score=min(1.0, max(0.0, -expm1(-effective_count / policy.normalization_scale))),
+        coverage_score=coverage,
         syndicated_families=detection.families,
         excluded_article_ids=detection.excluded_article_ids,
         config_version=config.version, syndication_algorithm_version=detection.algorithm_version,
-        evaluated_at=detection.evaluated_at,
+        evaluated_at=evaluated_at,
     )
