@@ -5,7 +5,6 @@ from datetime import datetime, timezone
 from typing import cast
 from langchain_core.embeddings import Embeddings
 from langchain.chat_models import BaseChatModel
-from pprint import pprint
 from tenacity import retry, stop_after_attempt, wait_exponential
 
 from app.pipeline.discover_articles import discover_articles
@@ -18,11 +17,19 @@ from app.pipeline.images import search_stock_images
 from app.providers.news_provider import ExtractedArticle, ArticleMetadata, NewsProvider
 from app.providers.providers import PROVIDERS
 from database.schema import Article
-from database.unit_of_work import database_session
+from database.unit_of_work import UnitOfWork, database_session
 from app import config
 from app.services import ArticleService
 from app.utils.concurrency import run_concurrently_with_limit
-from app.clusterer.run_clustering import run_clustering
+
+
+async def run_clustering(uow: UnitOfWork, model: BaseChatModel) -> None:
+    # Imported here, not at module top: app.clusterer pulls in hdbscan, umap,
+    # numba, pandas and scikit-learn (~400 MB RSS). The legacy pass is off by
+    # default, so most processes never need them.
+    from app.clusterer.run_clustering import run_clustering as _run_clustering
+
+    await _run_clustering(uow, model)
 
 
 async def process(
@@ -116,7 +123,7 @@ async def process(
                 categories=article_analysis.categories[:3],
                 is_paywalled=article_analysis.is_paywalled,
             )
-            pprint(article)
+            logging.debug("prepared article %s", article_metadata.link)
             articles.append(article)
 
         ArticleService.bulk_create_articles(articles, uow)
