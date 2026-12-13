@@ -337,3 +337,92 @@ def test_http_error_does_not_escape_refresh(monkeypatch: pytest.MonkeyPatch) -> 
     monkeypatch.setattr(urllib.request, "urlopen", urlopen)
 
     assert refresh_brief([_excerpt(1, "Prvi naslov")], None) is None
+
+
+def _replies(*replies: str):
+    prompts: list[str] = []
+    queue = list(replies)
+
+    def complete(prompt: str) -> str:
+        prompts.append(prompt)
+        return queue.pop(0)
+
+    return complete, prompts
+
+
+@pytest.mark.parametrize("first", ["", "   ", "{}", _response(title="Bo vlada zvišala plačo?")])
+def test_unusable_reply_is_retried_once(first: str) -> None:
+    complete, prompts = _replies(first, _response())
+
+    brief = generate_brief([_excerpt(7, "Prvi naslov")], complete=complete)
+
+    assert brief is not None and brief.title == HEADLINE
+    assert len(prompts) == 2
+    assert prompts[1].startswith(prompts[0])
+    assert "previous reply was rejected" in prompts[1]
+    assert "no question marks" in prompts[1]
+
+
+def test_question_title_reason_reaches_the_retry_prompt() -> None:
+    complete, prompts = _replies(_response(title="Bo vlada zvišala plačo?"), _response())
+
+    generate_brief([_excerpt(7, "Prvi naslov")], complete=complete)
+
+    assert "question or exclamation" in prompts[1]
+
+
+def test_usable_reply_is_not_retried() -> None:
+    complete, prompts = _replies(_response())
+
+    assert generate_brief([_excerpt(7, "Prvi naslov")], complete=complete) is not None
+    assert len(prompts) == 1
+
+
+def test_question_title_twice_keeps_previous_headline_and_new_bullets() -> None:
+    new_fact = "Sindikati so povišanje označili za premajhno in napovedali proteste."
+    bad = _response(
+        title="Je povišanje dovolj?",
+        bullets=[{"text": new_fact, "sources": [2], "previous": None}],
+    )
+    complete, prompts = _replies(bad, bad)
+    excerpts = [_excerpt(1, "Prvi"), _excerpt(2, "Drugi", hours=1)]
+
+    brief = generate_brief(excerpts, PREVIOUS, complete=complete)
+
+    assert len(prompts) == 2
+    assert brief == Brief(
+        title=PREVIOUS.title,
+        bullets=(Bullet(text=new_fact, article_ids=(2,)),),
+        lead_article_id=1,
+    )
+
+
+def test_question_title_twice_without_previous_returns_nothing(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    bad = _response(title="Bo vlada zvišala plačo?")
+    complete, prompts = _replies(bad, bad)
+
+    with caplog.at_level("WARNING", logger="clusterer.summary"):
+        assert generate_brief([_excerpt(7, "Prvi naslov")], complete=complete) is None
+
+    assert len(prompts) == 2
+    [record] = caplog.records
+    assert "after 2 attempts" in record.getMessage()
+    assert "question or exclamation" in record.getMessage()
+
+
+def test_empty_reply_twice_returns_nothing(caplog: pytest.LogCaptureFixture) -> None:
+    complete, prompts = _replies("", "")
+
+    with caplog.at_level("WARNING", logger="clusterer.summary"):
+        assert generate_brief([_excerpt(7, "Prvi naslov")], PREVIOUS, complete=complete) is None
+
+    assert len(prompts) == 2
+    [record] = caplog.records
+    assert "empty response" in record.getMessage()
+
+
+def test_parse_brief_still_rejects_question_titles() -> None:
+    assert parse_brief(_response(title="Bo vlada zvišala plačo?"), [_excerpt(1, "Prvi")]) is None
+    assert parse_brief("", [_excerpt(1, "Prvi")]) is None

@@ -55,6 +55,22 @@ def parse_bool_env(name: str, *, default: bool = False) -> bool:
 LEGACY_CLUSTERING_ENABLED = parse_bool_env("LEGACY_CLUSTERING_ENABLED", default=False)
 
 
+def parse_list_env(name: str) -> frozenset[str]:
+    """Comma-separated values, trimmed and lowercased. Unset or blank is empty."""
+    raw = os.getenv(name) or ""
+    return frozenset(item.strip().lower() for item in raw.split(",") if item.strip())
+
+
+# Provider keys the scraper skips entirely, e.g. a site that blocks the
+# server's IP and has no proxy configured.
+SCRAPER_DISABLED_PROVIDERS = parse_list_env("SCRAPER_DISABLED_PROVIDERS")
+# Optional HTTP(S) proxy for providers that block datacenter IPs. Used only for
+# the provider keys in SCRAPER_PROXY_PROVIDERS. Never logged: it may carry a
+# password.
+SCRAPER_PROXY_URL = (os.getenv("SCRAPER_PROXY_URL") or "").strip() or None
+SCRAPER_PROXY_PROVIDERS = parse_list_env("SCRAPER_PROXY_PROVIDERS")
+
+
 @dataclass
 class Category:
     name: str

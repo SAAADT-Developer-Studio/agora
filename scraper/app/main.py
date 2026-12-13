@@ -30,6 +30,7 @@ async def main() -> None:
     providers: list[str] | None = args.providers
 
     NewsProviderService.sync_providers(PROVIDERS)
+    log_fetch_settings()
 
     # TODO: implement recovering from a checkpoint timestamp
     # in case the scraper crashes, so we don't miss any articles
@@ -47,6 +48,24 @@ async def main() -> None:
             await asyncio.sleep(10 * 60)  # 10 minutes
     except KeyboardInterrupt:
         logging.info("Shutting down...")
+
+
+def log_fetch_settings() -> None:
+    known = {provider.key for provider in PROVIDERS}
+    for name, keys in (
+        ("SCRAPER_DISABLED_PROVIDERS", config.SCRAPER_DISABLED_PROVIDERS),
+        ("SCRAPER_PROXY_PROVIDERS", config.SCRAPER_PROXY_PROVIDERS),
+    ):
+        unknown = sorted(keys - known)
+        if unknown:
+            logging.warning(f"{name} has unknown provider keys: {', '.join(unknown)}")
+    if config.SCRAPER_DISABLED_PROVIDERS:
+        logging.info(f"Disabled providers: {', '.join(sorted(config.SCRAPER_DISABLED_PROVIDERS))}")
+    if config.SCRAPER_PROXY_PROVIDERS:
+        if config.SCRAPER_PROXY_URL:
+            logging.info(f"Proxy enabled for: {', '.join(sorted(config.SCRAPER_PROXY_PROVIDERS))}")
+        else:
+            logging.warning("SCRAPER_PROXY_PROVIDERS is set but SCRAPER_PROXY_URL is not")
 
 
 async def run(providers: list[str] | None = None) -> asyncio.Task:
