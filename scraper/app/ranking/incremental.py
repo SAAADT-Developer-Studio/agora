@@ -2,10 +2,11 @@
 
 A full score reads article bodies and embeddings and runs syndication. The
 clock-dependent part of an unchanged story is smaller than that: freshness is
-an exponential decay from a stored anchor, and momentum rebuckets stored
-per-article facts into the windows around the new evaluation time. Coverage,
-authority, newsworthiness, confidence, and article strength do not move until
-an input changes.
+an exponential decay from a stored anchor, momentum rebuckets stored
+per-article facts into the windows around the new evaluation time, and
+coverage decays stored per-publisher credit from each publisher's latest
+report. Authority, newsworthiness, confidence, and article strength do not
+move until an input changes.
 
 Inputs that feed the score, and where change detection reads them:
 
@@ -45,7 +46,9 @@ from app.ranking.cluster_confidence import (
     ALGORITHM_VERSION as CONFIDENCE_VERSION, finalize_ranking,
 )
 from app.ranking.contracts import RankingComponentScores, RankingConfig
-from app.ranking.coverage import ALGORITHM_VERSION as COVERAGE_VERSION
+from app.ranking.coverage import (
+    ALGORITHM_VERSION as COVERAGE_VERSION, CoverageConfig, coverage_score_from_facts,
+)
 from app.ranking.engine import ALGORITHM_VERSION as ENGINE_VERSION
 from app.ranking.freshness import (
     ALGORITHM_VERSION as FRESHNESS_VERSION, FreshnessConfig, max_age_cap,
@@ -59,7 +62,7 @@ from app.ranking.syndication import ALGORITHM_VERSION as SYNDICATION_VERSION
 
 
 # Bump when the stored component shape changes so old rows take a full score.
-STATE_VERSION = "2"
+STATE_VERSION = "3"
 _FALSE = {"0", "false", "no", "off"}
 _TRUE = {"1", "true", "yes", "on"}
 _SUMMARY_KEYS = (
@@ -210,8 +213,17 @@ def state_is_reusable(components: object) -> bool:
         return False
     summary = components.get("summary")
     facts = components.get("momentum_facts")
+    coverage_facts = components.get("coverage_facts")
     if not isinstance(summary, dict) or not isinstance(facts, list):
         return False
+    if not isinstance(coverage_facts, list):
+        return False
+    for fact in coverage_facts:
+        if not isinstance(fact, dict) or not isinstance(fact.get("latest_report_at"), str):
+            return False
+        weight = fact.get("weight")
+        if isinstance(weight, bool) or not isinstance(weight, (int, float)) or not 0 <= weight <= 1:
+            return False
     if not isinstance(components.get("rank_version"), str):
         return False
     category = components.get("rank_category")
@@ -318,8 +330,8 @@ def cheap_observation(
     """Rebuild one story_rank observation without article text or syndication.
 
     The summary matches ``_summary_components`` for a full score at
-    ``evaluated_at``: freshness and momentum move, and the other stored
-    components stay. ``finalize_ranking`` applies the same gates as the engine.
+    ``evaluated_at``: freshness, momentum, and coverage move, and the other
+    stored components stay. ``finalize_ranking`` applies the same gates as the engine.
     """
     if evaluated_at.tzinfo is None or evaluated_at.utcoffset() is None:
         raise ValueError("evaluated_at must have a timezone")
@@ -341,9 +353,17 @@ def cheap_observation(
         float(summary["category_half_life_hours"]), evaluated_at,
         FreshnessConfig.model_validate(config.parameters.get("freshness", {})),
     )
+    _effective, coverage = coverage_score_from_facts(
+        (
+            (float(fact["weight"]), _aware(fact["latest_report_at"], "latest report time"))
+            for fact in components["coverage_facts"]
+        ),
+        evaluated_at.astimezone(timezone.utc),
+        CoverageConfig.model_validate(config.parameters.get("coverage", {})),
+    )
     scores = {
         "article_contribution_score": float(summary["article_contribution_score"]),
-        "coverage_score": float(summary["coverage_score"]),
+        "coverage_score": coverage,
         "momentum_score": momentum,
         "semantic_importance_score": float(summary["semantic_importance_score"]),
     }
@@ -358,6 +378,7 @@ def cheap_observation(
         weighted.append(weighted_score)
     base = min(1.0, max(0.0, fsum(weighted)))
     summary["momentum_score"] = momentum
+    summary["coverage_score"] = coverage
     summary["freshness_score"] = freshness
     summary["freshness_factor"] = freshness
     summary["base_score"] = base

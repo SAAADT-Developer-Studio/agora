@@ -70,6 +70,9 @@ def _components() -> dict:
             "publisher_key": "publisher-1", "published_at": published,
             "qualifies": True, "is_new": True,
         }],
+        "coverage_facts": [{
+            "publisher_key": "publisher-1", "weight": 1.0, "latest_report_at": published,
+        }],
     }
 
 
@@ -282,6 +285,43 @@ def test_cheap_update_matches_full_rescore_with_partial_refresh_and_age_cap(hour
     assert full.freshness.freshness_score == pytest.approx(full.freshness.max_age_cap)
     _assert_close(cheap["score"], full.result.score)
     _assert_close(cheap["rank_components"], _summary_components(full))
+
+
+@pytest.mark.parametrize("hours_later", [0, 8, 72])
+def test_cheap_update_matches_full_rescore_with_coverage_recency(hours_later):
+    story = _reported_story()
+    config = resolve_ranking_config(RankingConfig(
+        version="incremental-equiv-v6",
+        parameters={
+            "coverage": {"recency_half_life_hours": 48.0},
+            "freshness": {"refresh_fraction": 0.15},
+        },
+    ))
+    initial = explain_cluster_ranking(prepare_story(story, NOW, config), NOW, config)
+    state = story_score_state(initial)
+    later = NOW + timedelta(hours=hours_later)
+    full = explain_cluster_ranking(prepare_story(story, later, config), later, config)
+    cheap = cheap_observation(state, later, config, story_id=story.id)
+    if hours_later:
+        assert full.coverage.coverage_score < initial.coverage.coverage_score
+    _assert_close(cheap["score"], full.result.score)
+    _assert_close(cheap["rank_components"], _summary_components(full))
+
+
+@pytest.mark.parametrize("coverage_facts", [
+    None,
+    "not-a-list",
+    [{"publisher_key": "publisher-1", "weight": 1.0}],
+    [{"publisher_key": "publisher-1", "weight": 1.5, "latest_report_at": "2026-09-13T12:00:00+00:00"}],
+    [{"publisher_key": "publisher-1", "weight": True, "latest_report_at": "2026-09-13T12:00:00+00:00"}],
+])
+def test_state_without_usable_coverage_facts_takes_a_full_score(coverage_facts):
+    components = _components()
+    if coverage_facts is None:
+        del components["coverage_facts"]
+    else:
+        components["coverage_facts"] = coverage_facts
+    assert not state_is_reusable(components)
 
 
 def test_state_without_first_report_time_takes_a_full_score():

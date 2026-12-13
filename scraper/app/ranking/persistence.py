@@ -378,6 +378,14 @@ def story_score_state(explanation: ClusterRankingExplanation) -> dict:
             }
             for item in explanation.momentum.articles
         ],
+        "coverage_facts": [
+            {
+                "publisher_key": item.publisher_key,
+                "weight": item.breadth_weight,
+                "latest_report_at": item.latest_report_at.isoformat(),
+            }
+            for item in explanation.coverage.publishers
+        ],
     }
 
 

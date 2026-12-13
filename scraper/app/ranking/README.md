@@ -320,13 +320,23 @@ Going from one to three raises the score by about 0.270, compared with about
 0.006 from twenty to twenty-two. No eligible publishers produces score 0.
 Freshness, publisher authority, embeddings, LLM rank, and the article-contribution
 total are not additional coverage weights. Time is used to determine eligibility
-and the detector's deterministic family ordering, without decaying coverage.
+and the detector's deterministic family ordering.
+
+`recency_half_life_hours` (Python default off) decays breadth. Each publisher's
+weight above, its `breadth_weight`, is multiplied by
+`2 ** (-hours_since_its_latest_report / recency_half_life_hours)` before the sum,
+so the score measures who still covers a story rather than everyone who ever
+did. A publisher that reports again gets its full weight back. Without it a
+story that ran for weeks kept coverage 0.94–0.99 after outlets had moved on.
+`recommended-v6` uses 48 hours. Publisher authority (RANK-5) averages with the
+undecayed breadth weights, so authority does not move with the clock.
 
 `CoverageResult` exposes the raw distinct count, effective count, normalized
 score, family metadata, excluded article IDs, and a `PublisherCoverage` record
 for every eligible publisher. Each record includes the canonical publisher key,
-article IDs, basis, final coverage weight, and related family IDs. Results record
-`coverage-v1`, the detector version, ranking configuration version, and evaluation
+article IDs, basis, breadth weight, recency factor, latest report time, final
+(decayed) coverage weight, and related family IDs. Results record
+`coverage-v2`, the detector version, ranking configuration version, and evaluation
 time. All result models are immutable.
 
 Coverage weights and its curve are validated by `CoverageConfig` under
@@ -515,6 +525,15 @@ than the grace period: `2 ** (-(story_age − grace) / max_age_half_life_hours)`
 where story age counts from `first_report_at`, the earliest eligible report.
 `max_age_cap` records that cap. The Python defaults (1 and off) keep the
 `freshness-v1` behavior.
+
+Partial refresh applies to every qualifying development, so a steady trickle of
+follow-ups settles freshness at `f / (1 − (1 − f) × 2 ** (−gap / half_life))`
+for refresh fraction `f` and a development every `gap` hours. With one every 12
+hours and a 24-hour half-life that is about 0.59 at `f = 0.3` and 0.38 at
+`f = 0.15`. `recommended-v6` uses 0.15. A burst of fifteen developments on a
+weeks-old story still lifts freshness above 0.9. The age cap stays off in
+`recommended-v6`: a cap gentle enough to let a weeks-old story's big day rank
+(e.g. a referendum on voting day) does not stop the stale long tail on its own.
 
 This event freshness component is separate from RANK-2's per-article freshness
 factor. Article contribution still discounts each report by its own age. The
@@ -1070,7 +1089,7 @@ engine. Thresholds and weights remain initial policies requiring calibration.
 The pure engine remains database-independent and still scores a `RankableCluster`.
 `prepare_story()` adapts one streaming story to that contract. The story id is
 passed as `cluster_id` inside the engine and is not written back. The observation
-job loads `recommended-v5` from `scraper/config/ranking.yaml`. Run commands from the Agora repository root:
+job loads `recommended-v6` from `scraper/config/ranking.yaml`. Run commands from the Agora repository root:
 
 ```bash
 make migrate

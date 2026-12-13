@@ -1,6 +1,6 @@
 from datetime import datetime, timedelta, timezone
 from itertools import permutations
-from math import isfinite
+from math import exp, isfinite
 
 import pytest
 from pydantic import ValidationError
@@ -44,7 +44,7 @@ def test_independent_publishers_receive_one_unit_each_with_explainable_output():
     assert all(publisher.coverage_weight == 1.0 for publisher in result.publishers)
     assert result.syndicated_families == ()
     assert result.config_version == "coverage-test-v1"
-    assert result.algorithm_version == "coverage-v1"
+    assert result.algorithm_version == "coverage-v2"
     assert result.syndication_algorithm_version == "syndication-v1"
     assert result.model_dump(mode="json")["evaluated_at"] == "2026-09-13T12:00:00Z"
 
@@ -290,3 +290,70 @@ def test_invalid_coverage_policy_is_rejected(parameters):
 def test_naive_evaluation_time_is_rejected():
     with pytest.raises(ValueError, match="timezone"):
         score(article(), evaluated_at=NOW.replace(tzinfo=None))
+
+
+def test_recency_is_off_by_default_so_lifetime_breadth_never_decays():
+    old = tuple(article(index, content=" ".join(f"old{index}word{n}" for n in range(70)),
+                        published_at=NOW - timedelta(days=20))
+                for index in range(1, 6))
+    result = score(*old)
+    assert result.effective_publisher_count == 5.0
+    assert all(publisher.recency_factor == 1.0 for publisher in result.publishers)
+    assert all(publisher.coverage_weight == publisher.breadth_weight == 1.0
+               for publisher in result.publishers)
+
+
+def test_publisher_credit_halves_every_recency_half_life_after_its_latest_report():
+    reports = (
+        article(1, content=REPORT, published_at=NOW),
+        article(2, content=UPDATE, published_at=NOW - timedelta(hours=48)),
+        article(3, content=PARAPHRASE, published_at=NOW - timedelta(hours=96)),
+    )
+    result = score(*reports, recency_half_life_hours=48)
+    assert weights(result) == pytest.approx({
+        "publisher-001": 1.0, "publisher-002": 0.5, "publisher-003": 0.25,
+    })
+    assert {p.publisher_key: p.breadth_weight for p in result.publishers} == {
+        "publisher-001": 1.0, "publisher-002": 1.0, "publisher-003": 1.0,
+    }
+    assert result.publishers[1].latest_report_at == NOW - timedelta(hours=48)
+    assert result.effective_publisher_count == pytest.approx(1.75)
+    assert result.coverage_score == pytest.approx(1.0 - exp(-1.75 / 5.0))
+    assert result.distinct_publisher_count == 3
+
+
+def test_a_publishers_latest_report_restores_its_full_credit():
+    stale = article(1, content=REPORT, published_at=NOW - timedelta(days=10))
+    again = article(2, publisher_key="publisher-001", content=UPDATE, published_at=NOW)
+    assert weights(score(stale, recency_half_life_hours=48))["publisher-001"] == pytest.approx(1 / 32)
+    assert weights(score(stale, again, recency_half_life_hours=48)) == {"publisher-001": 1.0}
+
+
+def test_a_weeks_old_story_loses_breadth_that_a_currently_covered_story_keeps():
+    def story(age_hours):
+        return tuple(article(index, content=" ".join(f"r{index}w{n}" for n in range(70)),
+                             published_at=NOW - timedelta(hours=age_hours))
+                     for index in range(1, 21))
+    lifetime_old = score(*story(24 * 21)).coverage_score
+    current = score(*story(2), recency_half_life_hours=48).coverage_score
+    stale = score(*story(24 * 21), recency_half_life_hours=48).coverage_score
+    assert lifetime_old > 0.98
+    assert current > 0.95
+    assert stale < 0.01
+
+
+def test_recency_keeps_syndication_discounts_before_decaying():
+    first = article(1, content=REPORT, published_at=NOW - timedelta(hours=24))
+    copy = article(2, content=REPORT, published_at=NOW - timedelta(hours=24))
+    result = score(first, copy, recency_half_life_hours=24)
+    by_key = {p.publisher_key: p for p in result.publishers}
+    assert by_key["publisher-001"].coverage_weight == pytest.approx(0.5)
+    assert by_key["publisher-002"].breadth_weight < 1.0
+    assert by_key["publisher-002"].coverage_weight == pytest.approx(
+        by_key["publisher-002"].breadth_weight * 0.5)
+
+
+@pytest.mark.parametrize("hours", [0, -1, float("inf"), float("nan")])
+def test_invalid_recency_half_life_is_rejected(hours):
+    with pytest.raises(ValidationError):
+        score(article(), recency_half_life_hours=hours)

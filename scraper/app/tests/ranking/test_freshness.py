@@ -120,6 +120,50 @@ def test_repeated_developments_accumulate_but_one_report_cannot_restart_an_old_s
     assert one.freshness_score < two.freshness_score < 1.0
 
 
+def _distinct_development(article_id, published_at):
+    """A development with its own wording and an embedding unlike every other one."""
+    words = " ".join(f"dev{article_id}word{n}" for n in range(60))
+    embedding = tuple(1.0 if axis == article_id else 0.0 for axis in range(80))
+    return article(article_id, content=words, summary=words, embedding=embedding,
+                   published_at=published_at)
+
+
+def _trickle_story(first_report_hours_ago, every_hours):
+    first = article(1, published_at=NOW - timedelta(hours=first_report_hours_ago),
+                    embedding=tuple(1.0 if axis == 0 else 0.0 for axis in range(80)))
+    hours = first_report_hours_ago - every_hours
+    developments = []
+    while hours >= 0:
+        developments.append(_distinct_development(len(developments) + 2, NOW - timedelta(hours=hours)))
+        hours -= every_hours
+    return (first, *developments)
+
+
+@pytest.mark.parametrize(("fraction", "low", "high"), [(0.3, 0.55, 0.65), (0.15, 0.33, 0.42)])
+def test_a_steady_trickle_of_follow_ups_settles_at_a_level_set_by_the_refresh_fraction(
+    fraction, low, high,
+):
+    # Three weeks of one follow-up every 12 hours. With a 24h half-life the
+    # steady state is fraction / (1 - (1 - fraction) * 2 ** -0.5): about 0.59 at
+    # recommended-v4/v5's 0.3, which kept weeks-old stories in the top 30, and
+    # about 0.38 at recommended-v6's 0.15.
+    result = score(*_trickle_story(21 * 24, 12), refresh_fraction=fraction)
+    assert all(item.qualifies_as_development for item in result.articles[1:])
+    steady = fraction / (1 - (1 - fraction) * 2 ** -0.5)
+    assert low < steady < high
+    assert result.freshness_score == pytest.approx(steady, rel=0.01)
+
+
+def test_a_burst_of_developments_still_revives_an_old_story_at_a_low_refresh_fraction():
+    # A long-running story's big day (e.g. a vote): fifteen outlets within an hour.
+    old = article(1, published_at=NOW - timedelta(days=16),
+                  embedding=tuple(1.0 if axis == 0 else 0.0 for axis in range(80)))
+    burst = [_distinct_development(index, NOW - timedelta(minutes=4 * (16 - index)))
+             for index in range(2, 17)]
+    result = score(old, *burst, refresh_fraction=0.15)
+    assert result.freshness_score > 0.9
+
+
 def test_max_age_cap_is_off_by_default_and_inactive_during_the_grace_period():
     first = NOW - timedelta(hours=100)
     result = score(article(1, published_at=first), _development(2, NOW), max_age_grace_hours=120)

@@ -208,7 +208,7 @@ def test_component_averages_distinct_independent_publishers_with_explainable_out
     assert [item.coverage_weight for item in result.publishers] == [1.0, 1.0]
     assert all(not item.used_fallback for item in result.publishers)
     assert result.algorithm_version == "publisher-authority-v1"
-    assert result.coverage_algorithm_version == "coverage-v1"
+    assert result.coverage_algorithm_version == "coverage-v2"
     assert result.syndication_algorithm_version == "syndication-v1"
     assert result.config_version == "authority-test-v1"
     assert result.model_dump(mode="json")["evaluated_at"] == "2026-09-13T12:00:00Z"
@@ -331,3 +331,18 @@ def test_invalid_authority_policy_is_rejected(parameters):
 def test_naive_evaluation_time_is_rejected():
     with pytest.raises(ValueError, match="timezone"):
         score(article(), evaluated_at=NOW.replace(tzinfo=None))
+
+
+def test_authority_weights_ignore_coverage_recency_so_the_score_does_not_drift_with_time():
+    now = NOW
+    cluster = RankableCluster(cluster_id=7, articles=(
+        RankableArticle(article_id=1, publisher_key="old", title="Report", content=REPORT,
+                        published_at=now - timedelta(days=6), publisher_authority_score=1.0),
+        RankableArticle(article_id=2, publisher_key="new", title="Report", content=UPDATE,
+                        published_at=now, publisher_authority_score=0.0),
+    ))
+    config = RankingConfig(version="authority-recency",
+                           parameters={"coverage": {"recency_half_life_hours": 24}})
+    result = score_publisher_authority(cluster, now, config)
+    assert result.publisher_authority_score == 0.5
+    assert result.effective_publisher_count == 2.0
