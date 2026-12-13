@@ -2,6 +2,9 @@ import asyncio
 import dotenv
 import logging
 import argparse
+import openai
+from langchain.chat_models import BaseChatModel
+from langchain_core.embeddings import Embeddings
 from langchain_openai import OpenAIEmbeddings
 
 from app.services import NewsProviderService
@@ -37,29 +40,35 @@ async def main() -> None:
     # Keep track of background cache population tasks
     background_tasks = set()
 
-    try:
-        while True:
-            cache_task = await run(providers)
-            # Keep reference to prevent task from being garbage collected
-            background_tasks.add(cache_task)
-            cache_task.add_done_callback(background_tasks.discard)
+    # Build the API clients once. A new OpenAIEmbeddings per cycle opened a new
+    # AsyncOpenAI client and httpx connection pool every 10 minutes and never
+    # closed it. We own the embeddings pool so it is closed on shutdown. The chat
+    # model uses langchain-openai's process-wide cached httpx client.
+    async with openai.DefaultAsyncHttpxClient() as embeddings_http_client:
+        embeddings = OpenAIEmbeddings(
+            model="text-embedding-3-small",
+            dimensions=768,
+            http_async_client=embeddings_http_client,
+        )
+        analysis_model = create_openrouter_chat_model()
 
-            await asyncio.sleep(10 * 60)  # 10 minutes
-    except KeyboardInterrupt:
-        logging.info("Shutting down...")
+        try:
+            while True:
+                cache_task = await run(providers, embeddings, analysis_model)
+                # Keep reference to prevent task from being garbage collected
+                background_tasks.add(cache_task)
+                cache_task.add_done_callback(background_tasks.discard)
+
+                await asyncio.sleep(10 * 60)  # 10 minutes
+        except KeyboardInterrupt:
+            logging.info("Shutting down...")
 
 
-async def run(providers: list[str] | None = None) -> asyncio.Task:
-    # https://docs.langchain.com/oss/python/integrations/text_embedding/cloudflare_workersai
-    # from langchain_cloudflare.embeddings import (
-    #     CloudflareWorkersAIEmbeddings,
-    # )
-    embeddings = OpenAIEmbeddings(
-        model="text-embedding-3-small",
-        dimensions=768,
-    )
-    analysis_model = create_openrouter_chat_model()
-
+async def run(
+    providers: list[str] | None,
+    embeddings: Embeddings,
+    analysis_model: BaseChatModel,
+) -> asyncio.Task:
     await process(
         providers=providers,
         embeddings=embeddings,
