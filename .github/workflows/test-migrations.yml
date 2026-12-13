@@ -48,6 +48,15 @@ jobs:
 
       - name: Downgrade the latest revision and re-apply it
         run: |
-          uv run --package database alembic -c packages/database/alembic.ini downgrade -1
+          uv run --package database python - <<'PYTHON'
+          from alembic import command
+          from alembic.config import Config
+          from alembic.script import ScriptDirectory
+
+          config = Config("packages/database/alembic.ini")
+          parent = ScriptDirectory.from_config(config).get_revision("head").down_revision
+          # A merge revision has two parents, so a relative downgrade is ambiguous.
+          command.downgrade(config, parent[0] if isinstance(parent, tuple) else parent or "base")
+          PYTHON
           make migrate
           make migrate-check
