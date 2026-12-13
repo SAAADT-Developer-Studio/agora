@@ -30,6 +30,8 @@ PROMPT_VERSION = 1
 _TIMEOUT_SECONDS = 30
 # A headline and five short bullets in JSON. Caps a rambling completion.
 _MAX_TOKENS = 800
+# One retry when the reply is empty, not JSON, or has a rejected headline.
+_ATTEMPTS = 2
 
 # Membership is added one article at a time, so landing on one of these counts
 # means the story just crossed that size. Past the last threshold, only a new
@@ -203,6 +205,21 @@ def parse_title(content: object) -> str | None:
     return candidate
 
 
+@dataclass(frozen=True)
+class _Parsed:
+    """What survived validation, and why the reply was rejected if it was."""
+
+    title: str | None
+    bullets: tuple[Bullet, ...]
+    problem: str | None
+
+    def brief(self, chosen: Sequence[ArticleExcerpt]) -> Brief | None:
+        if self.problem is not None or self.title is None:
+            return None
+        lead = chosen[0].article_id if chosen else None
+        return Brief(title=self.title, bullets=self.bullets, lead_article_id=lead)
+
+
 def parse_brief(
     content: str,
     chosen: Sequence[ArticleExcerpt],
@@ -213,16 +230,27 @@ def parse_brief(
     A bullet that continues a previous one keeps that bullet's sources too, so
     facts from articles no longer in the prompt stay attributed.
     """
+    return _parse(content, chosen, previous).brief(chosen)
+
+
+def _parse(
+    content: str,
+    chosen: Sequence[ArticleExcerpt],
+    previous: Brief | None,
+) -> _Parsed:
+    if not content.strip():
+        return _Parsed(None, (), "empty response")
     try:
         data = json.loads(content)
     except json.JSONDecodeError:
-        return None
+        return _Parsed(None, (), "not JSON")
     if not isinstance(data, dict):
-        return None
-    title = parse_title(data.get("title"))
+        return _Parsed(None, (), "not a JSON object")
+    raw_title = data.get("title")
+    title = parse_title(raw_title)
     raw_bullets = data.get("bullets")
-    if title is None or not isinstance(raw_bullets, list):
-        return None
+    if not isinstance(raw_bullets, list):
+        return _Parsed(title, (), "no bullets list")
     previous_bullets = previous.bullets if previous is not None else ()
     bullets: list[Bullet] = []
     seen: set[str] = set()
@@ -248,9 +276,19 @@ def parse_brief(
         if len(bullets) == MAX_BULLETS:
             break
     if not bullets:
-        return None
-    lead = chosen[0].article_id if chosen else None
-    return Brief(title=title, bullets=tuple(bullets), lead_article_id=lead)
+        return _Parsed(title, (), "no usable bullets")
+    if title is None:
+        return _Parsed(None, tuple(bullets), _title_problem(raw_title))
+    return _Parsed(title, tuple(bullets), None)
+
+
+def _title_problem(raw: object) -> str:
+    if not isinstance(raw, str):
+        return "title missing"
+    text = " ".join(raw.split())
+    if "?" in text or "!" in text:
+        return f"title is a question or exclamation: {text!r}"
+    return f"title rejected: {text!r}"
 
 
 def generate_brief(
@@ -265,20 +303,60 @@ def generate_brief(
     if not prompt:
         return None
     call = complete if complete is not None else _complete
-    try:
-        raw = call(prompt)
-    except _MissingKey:
-        return None
-    except Exception:
-        logger.warning("Story summary generation failed", exc_info=True)
-        return None
-    if not isinstance(raw, str):
-        logger.warning("Story summary generation returned %s", type(raw).__name__)
-        return None
-    brief = parse_brief(raw, chosen, previous)
-    if brief is None:
-        logger.warning("Story summary generation returned unusable output: %r", raw[:300])
-    return brief
+    parsed: _Parsed | None = None
+    raw = ""
+    for attempt in range(1, _ATTEMPTS + 1):
+        attempt_prompt = prompt if parsed is None else _retry_prompt(prompt, parsed)
+        try:
+            raw = call(attempt_prompt)
+        except _MissingKey:
+            return None
+        except Exception:
+            logger.warning("Story summary generation failed", exc_info=True)
+            return None
+        if not isinstance(raw, str):
+            logger.warning("Story summary generation returned %s", type(raw).__name__)
+            return None
+        parsed = _parse(raw, chosen, previous)
+        brief = parsed.brief(chosen)
+        if brief is not None:
+            if attempt > 1:
+                logger.info("Story summary usable on attempt %d", attempt)
+            return brief
+        if attempt < _ATTEMPTS:
+            logger.info("Story summary attempt %d unusable (%s); retrying", attempt, parsed.problem)
+
+    assert parsed is not None
+    # Good bullets under a rejected headline: keep the story's current headline
+    # rather than throwing the new bullets away. A story without a summary yet
+    # gets none, so it keeps its lead article's title and retries next time.
+    if parsed.title is None and parsed.bullets and previous is not None:
+        logger.info(
+            "Story summary kept the previous headline (%s); new bullets saved", parsed.problem
+        )
+        lead = chosen[0].article_id if chosen else None
+        return Brief(title=previous.title, bullets=parsed.bullets, lead_article_id=lead)
+    logger.warning(
+        "Story summary generation returned unusable output after %d attempts (%s): %r",
+        _ATTEMPTS,
+        parsed.problem,
+        raw[:300],
+    )
+    return None
+
+
+def _retry_prompt(prompt: str, parsed: _Parsed) -> str:
+    return "\n".join(
+        [
+            prompt,
+            "",
+            f"Your previous reply was rejected: {parsed.problem}.",
+            (
+                "Reply with the JSON object only. The headline must be a plain statement:"
+                " no question marks and no exclamation marks."
+            ),
+        ]
+    )
 
 
 def refresh_brief(

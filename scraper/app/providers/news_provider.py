@@ -8,6 +8,7 @@ import logging
 from pydantic import BaseModel, Field
 from readability import parse
 import app.config as config
+from app.providers.fetch_guard import FETCH_GUARD, FetchSuppressed
 
 
 # Cloudflare rejects the scraper's old Chrome/91 user agent. Keep this aligned
@@ -24,6 +25,8 @@ DEFAULT_HEADERS = {
     ),
     "Accept-Language": "sl-SI,sl;q=0.9,en;q=0.8",
 }
+
+REQUEST_TIMEOUT = httpx.Timeout(20, connect=10)
 
 
 @dataclass
@@ -78,28 +81,40 @@ class NewsProvider(ABC):
         self.bias_rating = bias_rating
         self.time_window = time_window
 
+    @property
+    def uses_proxy(self) -> bool:
+        return bool(config.SCRAPER_PROXY_URL) and self.key in config.SCRAPER_PROXY_PROVIDERS
+
+    def http_client(self) -> httpx.AsyncClient:
+        """Client for this provider's requests, through the proxy when configured."""
+        if self.uses_proxy:
+            return httpx.AsyncClient(proxy=config.SCRAPER_PROXY_URL)
+        return httpx.AsyncClient()
+
     async def fetch_articles(self) -> list[ArticleMetadata]:
         articles: list[ArticleMetadata] = []
-        async with httpx.AsyncClient() as client:
+        async with self.http_client() as client:
             for feed_url in self.rss_feeds:
                 try:
                     articles.extend(await self.fetch_rss_feed(client, feed_url))
+                except FetchSuppressed:
+                    # Skipped or failed; the fetch guard already logged why.
+                    continue
                 except Exception as e:
-                    logging.error(
-                        f"Error fetching RSS feed {feed_url}: {type(e).__name__}: {e!r}"
-                    )
+                    logging.error(f"Error fetching RSS feed {feed_url}: {type(e).__name__}: {e!r}")
         return articles
 
     async def fetch_rss_feed(
         self, client: httpx.AsyncClient, feed_url: str
     ) -> list[ArticleMetadata]:
         client.follow_redirects = True
-        response = await client.get(
+        response = await FETCH_GUARD.get(
+            client,
             feed_url,
             headers=DEFAULT_HEADERS,
-            timeout=httpx.Timeout(20, connect=10),
+            timeout=REQUEST_TIMEOUT,
+            what="RSS feed",
         )
-        response.raise_for_status()
         feed = feedparser.parse(response.text)
 
         articles = []
@@ -116,9 +131,7 @@ class NewsProvider(ABC):
         try:
             image_urls = self.parse_rss_entry_image_urls(entry)
         except Exception as e:
-            logging.error(
-                f"Error extracting image URLs for {self.name}: {type(e).__name__}: {e!r}"
-            )
+            logging.error(f"Error extracting image URLs for {self.name}: {type(e).__name__}: {e!r}")
 
         return ArticleMetadata(
             title=entry["title"],
@@ -138,14 +151,15 @@ class NewsProvider(ABC):
         return f"{self.url}{link}"
 
     async def fetch_article_html(self, url: str) -> str:
-        async with httpx.AsyncClient() as client:
+        async with self.http_client() as client:
             client.follow_redirects = True
-            response = await client.get(
+            response = await FETCH_GUARD.get(
+                client,
                 url,
                 headers=DEFAULT_HEADERS,
-                timeout=httpx.Timeout(20, connect=10),
+                timeout=REQUEST_TIMEOUT,
+                what="article",
             )
-            response.raise_for_status()
             return response.text
 
     def extract_article_from_html(self, html: str, url: str) -> ExtractedArticle:

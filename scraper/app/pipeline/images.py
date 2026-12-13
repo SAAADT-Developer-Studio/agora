@@ -7,7 +7,24 @@ from app.pipeline.analyzer import ArticleAnalysis
 from app import config
 
 
-async def search_pexels_image(query: str) -> str | None:
+def clean_stock_image_query(query: str | None) -> str | None:
+    """The search phrase, or None when there is nothing to search for.
+
+    Pexels answers an empty query with HTTP 400, and the analysis model
+    sometimes returns ``stock_image_search=""``.
+    """
+    if not isinstance(query, str):
+        return None
+    cleaned = " ".join(query.split())
+    return cleaned or None
+
+
+async def search_pexels_image(query: str | None) -> str | None:
+    cleaned = clean_stock_image_query(query)
+    if cleaned is None:
+        logging.info("Skipping Pexels search: empty stock image query")
+        return None
+    query = cleaned
     try:
         async with httpx.AsyncClient() as client:
             response = await client.get(
@@ -44,8 +61,9 @@ async def search_stock_images(
         metadata_imgs = article_metadata.image_urls or []
         has_images = len(extracted_imgs) > 0 or len(metadata_imgs) > 0
 
-        if analysis.mentions_minors is True or not has_images:
-            tasks.append(search_pexels_image(analysis.stock_image_search))
+        query = clean_stock_image_query(analysis.stock_image_search)
+        if query and (analysis.mentions_minors is True or not has_images):
+            tasks.append(search_pexels_image(query))
         else:
             tasks.append(asyncio.sleep(0, result=None))
 

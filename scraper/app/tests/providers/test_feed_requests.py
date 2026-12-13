@@ -44,6 +44,7 @@ async def test_fetch_rss_feed_sends_shared_headers_and_timeout():
             captured["kwargs"] = kwargs
 
             class Response:
+                status_code = 200
                 text = "<rss></rss>"
 
                 def raise_for_status(self):
@@ -83,6 +84,7 @@ async def test_fetch_article_html_sends_shared_headers_and_timeout(monkeypatch):
             captured["follow_redirects"] = self.follow_redirects
 
             class Response:
+                status_code = 200
                 text = "<html>ok</html>"
 
                 def raise_for_status(self):

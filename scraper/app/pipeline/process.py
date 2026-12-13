@@ -15,6 +15,7 @@ from app.pipeline.analyzer import (
 )
 from app.pipeline.images import search_stock_images
 from app.providers.news_provider import ExtractedArticle, ArticleMetadata, NewsProvider
+from app.providers.fetch_guard import FetchSuppressed
 from app.providers.providers import PROVIDERS
 from database.schema import Article
 from database.unit_of_work import UnitOfWork, database_session
@@ -152,6 +153,10 @@ async def extract_article(
     logging.info(f"Extracting article: {article_metadata.link}")
     try:
         return await provider.extract_article(article_metadata.link)
+    except FetchSuppressed:
+        # Blocked, rate limited, or failed after retries; already logged.
+        # The article still goes on with its RSS title and summary.
+        return None
     except Exception as e:
         logging.error(f"Error extracting article from {article_metadata.link}: {e}")
         return None

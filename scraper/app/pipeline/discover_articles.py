@@ -86,6 +86,11 @@ async def discover_articles(provider_keys: list[str] | None = None):
     if not provider_keys:
         provider_keys = list(providers_map.keys())
 
+    disabled = [key for key in provider_keys if key in config.SCRAPER_DISABLED_PROVIDERS]
+    if disabled:
+        logging.info(f"Skipping disabled providers: {', '.join(disabled)}")
+        provider_keys = [key for key in provider_keys if key not in disabled]
+
     tasks = [fetch(providers_map[key]) for key in provider_keys]
     results = await asyncio.gather(*tasks, return_exceptions=True)
     successes: list[ArticleMetadata] = []
