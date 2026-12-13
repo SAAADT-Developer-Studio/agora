@@ -13,6 +13,7 @@ from app.pipeline.analyzer import (
     analyze_articles,
     generate_embeddings,
     ArticleAnalysis,
+    normalize_categories,
 )
 from app.pipeline.images import search_stock_images
 from app.providers.news_provider import ExtractedArticle, ArticleMetadata, NewsProvider
@@ -113,7 +114,7 @@ async def process(
                 embedding=embedding,
                 news_provider_key=article_metadata.provider_key,
                 image_urls=image_urls,
-                categories=article_analysis.categories[:3],
+                categories=normalize_categories(article_analysis.categories),
                 is_paywalled=article_analysis.is_paywalled,
             )
             pprint(article)
