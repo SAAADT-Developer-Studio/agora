@@ -18,6 +18,7 @@ the story has enough coverage on at least two sides. See ``StorySummary``.
 import json
 import logging
 import os
+import re
 import urllib.error
 import urllib.request
 from collections.abc import Callable, Sequence
@@ -26,7 +27,8 @@ from datetime import datetime
 
 MODEL = "deepseek/deepseek-v4-flash"
 # Bump when the prompt or output shape changes, so rows can be compared.
-PROMPT_VERSION = 1
+# 2: stricter capitalization rules, and headline casing repaired from the articles.
+PROMPT_VERSION = 2
 _TIMEOUT_SECONDS = 30
 # A headline and five short bullets in JSON. Caps a rambling completion.
 _MAX_TOKENS = 800
@@ -76,6 +78,11 @@ _RESPONSE_FORMAT = {
 }
 
 _JUNK_PREFIXES = ("here is", "here's", "headline:", "title:", "naslov:", "naslov je")
+_WORD = re.compile(r"[^\W\d_]+(?:[-'’][^\W\d_]+)*")
+# Characters that end a sentence; the next word may be capitalized only by position.
+_SENTENCE_END = ".!?:…"
+# Quotes and brackets that can sit between a sentence end and the next word.
+_OPENERS = "\"'„“”‚‘’«»‹›([{–—- "
 
 
 class _MissingKey(Exception):
@@ -147,7 +154,12 @@ def build_prompt(chosen: Sequence[ArticleExcerpt], previous: Brief | None = None
         "",
         "Return a headline and key-point bullets.",
         "Headline: neutral, factual, and concise, under 100 characters.",
-        "Use natural capitalization: capitalize the first letter and proper names only.",
+        (
+            "Headline capitalization: Slovenian sentence case. The first word always starts"
+            " with a capital letter. Spell every person, place, institution, party, company,"
+            " law, and acronym exactly as the articles do (for example Logar, EU, RTV"
+            " Slovenija, V Bruslju, ZIUrs). Never write the headline in lowercase."
+        ),
         "No clickbait, no questions, no exclamation marks.",
         (
             f"Bullets: 1 to {MAX_BULLETS} key facts, most important first. Use fewer when the"
@@ -158,10 +170,12 @@ def build_prompt(chosen: Sequence[ArticleExcerpt], previous: Brief | None = None
         "For each bullet, list in `sources` the numbers of the articles below that support it.",
     ]
     if previous is not None and previous.bullets:
+        references = excerpt_texts(chosen)
+        previous_title = restore_capitalization(previous.title, references)
         lines += [
             "",
             "The story already has this summary, written from earlier articles:",
-            f"Headline: {previous.title}",
+            f"Headline: {previous_title}",
         ]
         for index, bullet in enumerate(previous.bullets, start=1):
             lines.append(f"P{index}. {bullet.text}")
@@ -174,6 +188,11 @@ def build_prompt(chosen: Sequence[ArticleExcerpt], previous: Brief | None = None
                 " bullets that no longer matter. Set `previous` to null for new bullets."
             ),
         ]
+        if title_needs_repair(previous.title, references):
+            lines.append(
+                "The previous headline was capitalized wrongly. Keep its wording but fix the"
+                " capitalization as described above."
+            )
     else:
         lines.append("Set `previous` to null on every bullet.")
     lines += ["", "Articles:"]
@@ -188,7 +207,8 @@ def build_prompt(chosen: Sequence[ArticleExcerpt], previous: Brief | None = None
     return "\n".join(lines)
 
 
-def parse_title(content: object) -> str | None:
+def parse_title(content: object, references: Sequence[str] = ()) -> str | None:
+    """Clean a model headline. ``references`` are article texts used to repair casing."""
     if not isinstance(content, str):
         return None
     candidate = " ".join(content.split())
@@ -198,17 +218,97 @@ def parse_title(content: object) -> str | None:
         or (candidate[0] == "«" and candidate[-1] == "»")
     ):
         candidate = candidate[1:-1].strip()
+    candidate = restore_capitalization(candidate, references)
     if not _is_usable_title(candidate):
         return None
     return candidate
+
+
+def excerpt_texts(excerpts: Sequence[ArticleExcerpt]) -> list[str]:
+    """Article titles, leads, and summaries: the casing reference for a headline."""
+    texts: list[str] = []
+    for excerpt in excerpts:
+        texts.extend(text for text in (excerpt.title, excerpt.deck, excerpt.summary) if text)
+    return texts
+
+
+def restore_capitalization(title: str, references: Sequence[str] = ()) -> str:
+    """Undo lowercasing the model applied to a headline. Never lowercases anything.
+
+    A headline word takes the casing the articles use for it in the middle of a
+    sentence (``logar`` -> ``Logar``, ``eu`` -> ``EU``, ``Rtv`` -> ``RTV``,
+    ``ziurs`` -> ``ZIUrs``) when that casing is more common there than the
+    lowercase form and only adds capitals. Words at the start of a sentence say
+    nothing about proper names and are not counted. The first letter of the
+    headline is always capitalized.
+    """
+    casing = _casing_map(references)
+    parts = []
+    last = 0
+    for match in _WORD.finditer(title):
+        word = match.group()
+        form = casing.get(word.casefold())
+        parts.append(title[last : match.start()])
+        parts.append(form if form is not None and _only_adds_capitals(word, form) else word)
+        last = match.end()
+    parts.append(title[last:])
+    repaired = "".join(parts)
+    for index, char in enumerate(repaired):
+        if char.isalpha():
+            if char.islower():
+                repaired = repaired[:index] + char.upper() + repaired[index + 1 :]
+            break
+    return repaired
+
+
+def title_needs_repair(title: str, references: Sequence[str] = ()) -> bool:
+    """True when a stored headline has casing ``restore_capitalization`` would change."""
+    return bool(title) and restore_capitalization(title, references) != title
+
+
+def _only_adds_capitals(word: str, form: str) -> bool:
+    if len(word) != len(form) or word == form:
+        return False
+    return all(
+        a == b or (a.islower() and b.isupper() and a == b.lower()) for a, b in zip(word, form)
+    )
+
+
+def _casing_map(references: Sequence[str]) -> dict[str, str]:
+    """Casefolded word -> the capitalized form articles prefer for it mid-sentence."""
+    lower_counts: dict[str, int] = {}
+    cased_counts: dict[str, dict[str, int]] = {}
+    for text in references:
+        for match in _WORD.finditer(text):
+            word = match.group()
+            key = word.casefold()
+            if word.islower():
+                lower_counts[key] = lower_counts.get(key, 0) + 1
+            elif len(word) > 1 and not _starts_sentence(text, match.start()):
+                forms = cased_counts.setdefault(key, {})
+                forms[word] = forms.get(word, 0) + 1
+    casing: dict[str, str] = {}
+    for key, forms in cased_counts.items():
+        if sum(forms.values()) > lower_counts.get(key, 0):
+            casing[key] = max(forms.items(), key=lambda item: (item[1], item[0]))[0]
+    return casing
+
+
+def _starts_sentence(text: str, position: int) -> bool:
+    before = text[:position].rstrip(_OPENERS)
+    return not before or before[-1] in _SENTENCE_END
 
 
 def parse_brief(
     content: str,
     chosen: Sequence[ArticleExcerpt],
     previous: Brief | None = None,
+    references: Sequence[str] | None = None,
 ) -> Brief | None:
     """Validate the model's JSON. Article numbers become article ids.
+
+    ``references`` (default: the chosen articles' texts) repair the headline's
+    capitalization.
 
     A bullet that continues a previous one keeps that bullet's sources too, so
     facts from articles no longer in the prompt stay attributed.
@@ -219,7 +319,9 @@ def parse_brief(
         return None
     if not isinstance(data, dict):
         return None
-    title = parse_title(data.get("title"))
+    title = parse_title(
+        data.get("title"), excerpt_texts(chosen) if references is None else references
+    )
     raw_bullets = data.get("bullets")
     if title is None or not isinstance(raw_bullets, list):
         return None
@@ -275,7 +377,7 @@ def generate_brief(
     if not isinstance(raw, str):
         logger.warning("Story summary generation returned %s", type(raw).__name__)
         return None
-    brief = parse_brief(raw, chosen, previous)
+    brief = parse_brief(raw, chosen, previous, excerpt_texts(excerpts))
     if brief is None:
         logger.warning("Story summary generation returned unusable output: %r", raw[:300])
     return brief
@@ -290,13 +392,17 @@ def refresh_brief(
 ) -> Brief | None:
     """New summary when the story changed enough and the model delivered, else None.
 
-    ``force`` skips the change check, e.g. after another story merged in.
+    ``force`` skips the change check, e.g. after another story merged in. A
+    previous headline with broken capitalization (e.g. ``logar želi …``) also
+    refreshes, because the prompt otherwise keeps it word for word.
     """
     lead = lead_article(excerpts)
     if lead is None:
         return None
-    if not force and not should_refresh(
-        previous, member_count=len(excerpts), lead_article_id=lead.article_id
+    if (
+        not force
+        and not should_refresh(previous, member_count=len(excerpts), lead_article_id=lead.article_id)
+        and not (previous is not None and title_needs_repair(previous.title, excerpt_texts(excerpts)))
     ):
         return None
     return generate_brief(excerpts, previous, complete=complete)
@@ -349,6 +455,9 @@ def _is_usable_title(text: str) -> bool:
     if any(char in text for char in "!?"):
         return False
     if text[0] in "#*-`>":
+        return False
+    first_letter = next((char for char in text if char.isalpha()), "")
+    if first_letter.islower():
         return False
     lowered = text.casefold()
     if lowered.startswith(_JUNK_PREFIXES):
