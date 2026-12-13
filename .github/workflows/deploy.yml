@@ -117,6 +117,10 @@ jobs:
           # Unset in repo variables, so Ansible writes false. Set the variable
           # LEGACY_CLUSTERING_ENABLED=true to turn the old cluster_v2 pass back on.
           LEGACY_CLUSTERING_ENABLED: ${{ vars.LEGACY_CLUSTERING_ENABLED }}
+          # Optional; unset means scrape every provider directly.
+          SCRAPER_DISABLED_PROVIDERS: ${{ vars.SCRAPER_DISABLED_PROVIDERS }}
+          SCRAPER_PROXY_PROVIDERS: ${{ vars.SCRAPER_PROXY_PROVIDERS }}
+          SCRAPER_PROXY_URL: ${{ secrets.SCRAPER_PROXY_URL }}
           GRAFANA_LOKI_URL: ${{ secrets.GRAFANA_LOKI_URL }}
           GRAFANA_LOKI_USERNAME: ${{ secrets.GRAFANA_LOKI_USERNAME }}
           GRAFANA_PROMETHEUS_URL: ${{ secrets.GRAFANA_PROMETHEUS_URL }}

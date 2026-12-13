@@ -1,22 +1,50 @@
+# The host has 1,920 MB RAM and no swap. Every container has a hard cap so one
+# process that grows cannot push the host into thrashing. memswap_limit equal to
+# mem_limit means no swap. A container over its cap is OOM-killed, and the
+# long-running services restart. Override a cap from .env if needed.
+x-scraper-env: &scraper-env
+  APP_ENV: ${APP_ENV}
+  OPENROUTER_API_KEY: ${OPENROUTER_API_KEY}
+  OPENROUTER_FALLBACK_API_KEY: ${OPENROUTER_FALLBACK_API_KEY}
+  OPENAI_API_KEY: ${OPENAI_API_KEY}
+  DATABASE_URL: ${DATABASE_URL}
+  PEXELS_API_KEY: ${PEXELS_API_KEY}
+  # Old cluster_v2 pass. Unset stays off. The clusterer service ignores this.
+  LEGACY_CLUSTERING_ENABLED: ${LEGACY_CLUSTERING_ENABLED:-false}
+  # Fewer glibc malloc arenas, so freed memory goes back to the OS instead of
+  # staying as per-thread arena fragmentation in a long-running process.
+  MALLOC_ARENA_MAX: "2"
+  # Sources that block the server's IP. Comma-separated provider keys.
+  # Unset: every provider is scraped directly (blocked hosts back off).
+  SCRAPER_DISABLED_PROVIDERS: ${SCRAPER_DISABLED_PROVIDERS:-}
+  SCRAPER_PROXY_URL: ${SCRAPER_PROXY_URL:-}
+  SCRAPER_PROXY_PROVIDERS: ${SCRAPER_PROXY_PROVIDERS:-}
+
 services:
   scraper:
     image: ${DOCKER_HUB_USERNAME}/vidik-scraper:${DOCKER_IMAGE_TAG:-latest}
     container_name: scraper
     restart: unless-stopped
-    environment:
-      APP_ENV: ${APP_ENV}
-      OPENROUTER_API_KEY: ${OPENROUTER_API_KEY}
-      OPENROUTER_FALLBACK_API_KEY: ${OPENROUTER_FALLBACK_API_KEY}
-      OPENAI_API_KEY: ${OPENAI_API_KEY}
-      DATABASE_URL: ${DATABASE_URL}
-      PEXELS_API_KEY: ${PEXELS_API_KEY}
-      # Old cluster_v2 pass. Unset stays off. The clusterer service ignores this.
-      LEGACY_CLUSTERING_ENABLED: ${LEGACY_CLUSTERING_ENABLED:-false}
+    mem_limit: ${SCRAPER_MEM_LIMIT:-640m}
+    memswap_limit: ${SCRAPER_MEM_LIMIT:-640m}
+    environment: *scraper-env
+
+  # One-shot story ranking run by the agora-ranking systemd timer
+  # (`docker compose run ... ranking`). Same image as scraper, own memory cap.
+  # The profile keeps `docker compose up` from starting it.
+  ranking:
+    image: ${DOCKER_HUB_USERNAME}/vidik-scraper:${DOCKER_IMAGE_TAG:-latest}
+    profiles: ["jobs"]
+    mem_limit: ${RANKING_MEM_LIMIT:-640m}
+    memswap_limit: ${RANKING_MEM_LIMIT:-640m}
+    environment: *scraper-env
 
   clusterer:
     image: ${DOCKER_HUB_USERNAME}/vidik-clusterer:${DOCKER_IMAGE_TAG:-latest}
     container_name: clusterer
     restart: unless-stopped
+    mem_limit: ${CLUSTERER_MEM_LIMIT:-384m}
+    memswap_limit: ${CLUSTERER_MEM_LIMIT:-384m}
     environment:
       APP_ENV: ${APP_ENV}
       DATABASE_URL: ${DATABASE_URL}
@@ -27,6 +55,8 @@ services:
     image: grafana/alloy:latest
     container_name: alloy
     restart: unless-stopped
+    mem_limit: ${ALLOY_MEM_LIMIT:-256m}
+    memswap_limit: ${ALLOY_MEM_LIMIT:-256m}
     privileged: true
     ports:
       - "12345:12345"

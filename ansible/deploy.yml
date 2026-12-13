@@ -23,6 +23,11 @@
       # Set the GitHub Actions variable LEGACY_CLUSTERING_ENABLED=true and
       # redeploy to turn it back on. The clusterer service does not read it.
       LEGACY_CLUSTERING_ENABLED: "{{ lookup('env', 'LEGACY_CLUSTERING_ENABLED') | default('false', true) }}"
+      # Optional handling for sources that block the server's IP. All blank by
+      # default. See scraper/README.md ("Blocked sources").
+      SCRAPER_DISABLED_PROVIDERS: "{{ lookup('env', 'SCRAPER_DISABLED_PROVIDERS') }}"
+      SCRAPER_PROXY_URL: "{{ lookup('env', 'SCRAPER_PROXY_URL') }}"
+      SCRAPER_PROXY_PROVIDERS: "{{ lookup('env', 'SCRAPER_PROXY_PROVIDERS') }}"
       # Grafana Alloy configuration
       GRAFANA_LOKI_URL: "{{ lookup('env', 'GRAFANA_LOKI_URL') }}"
       GRAFANA_LOKI_USERNAME: "{{ lookup('env', 'GRAFANA_LOKI_USERNAME') }}"
@@ -100,9 +105,10 @@
           Type=oneshot
           WorkingDirectory={{ project_dir }}
           # ranking.yaml is baked into the image and passed below (version recommended-v3).
+          # The `ranking` compose service is the scraper image with its own mem_limit.
           # A missing file is logged and the job falls back to hardcoded defaults.
           # An invalid file fails this oneshot.
-          ExecStart=/usr/bin/docker compose run --rm --no-deps -T --name agora-ranking scraper timeout --signal=TERM --kill-after=30s 25m python3 -u -m scripts.rank_clusters --days 14 --config /app/scraper/config/ranking.yaml
+          ExecStart=/usr/bin/docker compose run --rm --no-deps -T --name agora-ranking ranking timeout --signal=TERM --kill-after=30s 25m python3 -u -m scripts.rank_clusters --days 14 --config /app/scraper/config/ranking.yaml
           ExecStopPost=-/usr/bin/docker rm -f agora-ranking
           TimeoutStartSec=27min
           TimeoutStopSec=45s
