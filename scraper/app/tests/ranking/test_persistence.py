@@ -220,6 +220,45 @@ def test_category_ignores_repeated_publishers_copies_and_future_articles():
     assert derive_cluster_category(RankableCluster(cluster_id=1, articles=tuple(reversed(articles))), NOW, config) == "kultura"
 
 
+def _voter(id, publisher, *categories):
+    return RankableArticle(article_id=id, publisher_key=publisher, title=f"Report {id}",
+                           published_at=NOW - timedelta(hours=2) + timedelta(seconds=id),
+                           categories=categories, content=None)
+
+
+def test_disaster_tie_goes_to_the_category_more_voters_listed():
+    # Barič explosion: kriminal and okolje tie on primary votes, okolje has more support.
+    articles = [
+        _voter(1, "one", "kriminal", "lokalno"),
+        _voter(2, "two", "kriminal"),
+        _voter(3, "three", "okolje", "politika"),
+        _voter(4, "four", "okolje", "politika"),
+        _voter(5, "five", "politika", "okolje"),
+    ]
+    config = RankingConfig(version="test")
+    for ordered in (articles, list(reversed(articles))):
+        assert derive_cluster_category(RankableCluster(cluster_id=1, articles=tuple(ordered)), NOW, config) == "okolje"
+
+
+def test_foreign_story_minority_lokalno_vote_loses():
+    # Tirol avalanche: one publisher's lokalno label no longer wins a tie alphabetically.
+    articles = [
+        _voter(1, "one", "lokalno", "okolje"),
+        _voter(2, "two", "okolje"),
+    ]
+    config = RankingConfig(version="test")
+    assert derive_cluster_category(RankableCluster(cluster_id=1, articles=tuple(articles)), NOW, config) == "okolje"
+
+
+def test_category_full_tie_is_alphabetical_and_duplicates_count_once():
+    articles = [
+        _voter(1, "one", "sport", "sport", "kultura"),
+        _voter(2, "two", "kultura", "sport"),
+    ]
+    config = RankingConfig(version="test")
+    assert derive_cluster_category(RankableCluster(cluster_id=1, articles=tuple(articles)), NOW, config) == "kultura"
+
+
 def test_config_defaults_are_materialized_without_losing_overrides():
     config = resolve_ranking_config(RankingConfig(version="custom", parameters={
         "ranking": {"coverage_weight": 3}, "freshness": {"default_half_life_hours": 10},

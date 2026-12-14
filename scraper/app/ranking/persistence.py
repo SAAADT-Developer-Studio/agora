@@ -65,8 +65,13 @@ def derive_cluster_category(
     """One primary-category vote per publisher, excluding known family copies.
 
     Use each publisher's earliest categorized eligible report. Unknown-content
-    reports may vote; no text match can be inferred from missing content. Ties
-    are alphabetical, never based on an importance priority for a category.
+    reports may vote; no text match can be inferred from missing content.
+
+    The most primary votes wins. A tie on primary votes goes to the category
+    that more of the same voters listed anywhere in their categories, so a
+    story that two publishers file under ``kriminal`` and two under ``okolje``
+    goes to ``okolje`` when a third voter also lists ``okolje`` second. Only a
+    tie on both is alphabetical. No category gets an importance priority.
     """
     detection = detect_syndication(cluster, evaluated_at, config)
     eligible = {item.article_id for item in detection.articles if (
@@ -74,17 +79,23 @@ def derive_cluster_category(
     )}
     publishers: set[str] = set()
     votes: Counter[str] = Counter()
+    support: Counter[str] = Counter()
     for article in sorted(cluster.articles, key=lambda item: (
         item.published_at, item.first_seen_at or item.published_at, item.article_id,
     )):
         publisher = article.publisher_key.casefold()
         if article.article_id not in eligible or publisher in publishers or article.is_syndicated is True:
             continue
-        category = next((value.strip().casefold() for value in article.categories if value.strip()), None)
-        if category:
+        categories = list(dict.fromkeys(
+            value.strip().casefold() for value in article.categories if value.strip()
+        ))
+        if categories:
             publishers.add(publisher)
-            votes[category] += 1
-    return min(votes, key=lambda category: (-votes[category], category)) if votes else None
+            votes[categories[0]] += 1
+            support.update(categories)
+    return min(votes, key=lambda category: (
+        -votes[category], -support[category], category,
+    )) if votes else None
 
 
 def membership_confidence_from_story_similarity(
