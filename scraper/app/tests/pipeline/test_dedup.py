@@ -1,9 +1,12 @@
+from array import array
 from datetime import datetime, timedelta, timezone
 import math
+from unittest.mock import Mock
 
 import pytest
 
 from database.dedup import (
+    DEDUP_WINDOW_DAYS,
     REASON_CANONICAL_URL,
     REASON_CONTENT,
     REASON_EMBEDDING,
@@ -12,9 +15,12 @@ from database.dedup import (
     DedupIndex,
     canonicalize_url,
     compare_articles,
+    find_duplicate_across,
+    make_fingerprint,
     normalize_title,
 )
-from scripts.deduplicate_stories import find_story_duplicates
+from scripts import deduplicate_stories as dedup_script
+from scripts.deduplicate_stories import deduplicate_stories, find_story_duplicates
 
 NOW = datetime(2026, 12, 10, 12, 0, tzinfo=timezone.utc)
 
@@ -55,6 +61,9 @@ def test_canonicalize_url(raw: str, expected: str):
 def test_canonicalize_url_preserves_meaningful_query_ids():
     assert canonicalize_url("https://example.com/news?id=101") != canonicalize_url(
         "https://example.com/news?id=102"
+    )
+    assert canonicalize_url("https://example.com/news?s=1") != canonicalize_url(
+        "https://example.com/news?s=2"
     )
 
 
@@ -394,3 +403,102 @@ def test_find_story_duplicates_keeps_earliest_and_distinct_articles():
     assert findings[0].article_id == 2
     assert findings[0].canonical_article_id == 1
     assert findings[0].reason == REASON_CONTENT
+
+
+def test_fingerprint_uses_compact_storage_and_one_day_window():
+    assert DEDUP_WINDOW_DAYS == 1
+    fp = make_fingerprint(
+        DedupArticle(
+            article_id=1,
+            url="https://24ur.com/a",
+            provider_key="24ur",
+            title="Vlada potrdila proračun za prihodnje leto",
+            content=_body("proracun", 60),
+            embedding=[3.0, 4.0],
+        )
+    )
+    assert isinstance(fp.unit_embedding, array)
+    assert fp.unit_embedding.typecode == "f"
+    assert abs(fp.unit_embedding[0] - 0.6) < 1e-6
+    assert abs(fp.unit_embedding[1] - 0.8) < 1e-6
+    assert all(isinstance(h, int) for h in fp.body_shingles)
+
+
+def test_find_duplicate_across_checks_all_indexes():
+    db_index = DedupIndex(
+        [
+            DedupArticle(
+                article_id=1,
+                url="https://24ur.com/db",
+                provider_key="24ur",
+                title="Vlada sprejela proračun za prihodnje leto",
+                embedding=[1.0, 0.0],
+            )
+        ]
+    )
+    batch_index = DedupIndex(
+        [
+            DedupArticle(
+                article_id=None,
+                url="https://24ur.com/batch",
+                provider_key="24ur",
+                title="Drugi naslov",
+                content=_body("batch", 120),
+                embedding=[0.0, 1.0],
+            )
+        ]
+    )
+    candidate = DedupArticle(
+        article_id=None,
+        url="https://24ur.com/incoming",
+        provider_key="24ur",
+        title="Vlada sprejela proračun za prihodnje leto",
+        content=_body("batch", 120),
+        embedding=[1.0, 0.0],
+    )
+    match = find_duplicate_across(candidate, db_index, batch_index)
+    assert match is not None
+    assert match.reason == REASON_CONTENT
+    assert match.canonical_url == "https://24ur.com/batch"
+
+
+def test_deduplicate_stories_pages_in_batches(monkeypatch):
+    body = _body("novica", 100)
+    pages = [[10, 20], [30], []]
+    seen_after_ids: list[int] = []
+
+    def fake_next_batch(_uow, *, since, after_id, batch_size):
+        seen_after_ids.append(after_id)
+        assert batch_size == 2
+        return pages.pop(0)
+
+    members_by_id = {
+        10: [
+            DedupArticle(1, "https://24ur.com/1", "24ur", "Vlada potrdila zakon", content=body, published_at=NOW),
+            DedupArticle(2, "https://24ur.com/2", "24ur", "Vlada potrdila zakon (VIDEO)", content=body, published_at=NOW + timedelta(minutes=5)),
+        ],
+        20: [
+            DedupArticle(3, "https://rtv.si/1", "rtv", "Edini članek", content=body, published_at=NOW),
+        ],
+        30: [
+            DedupArticle(4, "https://siol.net/1", "siol", "Požar v Mariboru je pogašen", content=body, published_at=NOW),
+            DedupArticle(5, "https://siol.net/2", "siol", "Požar v Mariboru je pogašen (FOTO)", content=body, published_at=NOW + timedelta(minutes=10)),
+        ],
+    }
+
+    def fake_load(_uow, story_ids):
+        return {sid: members_by_id[sid] for sid in story_ids}
+
+    monkeypatch.setattr(dedup_script, "_next_story_id_batch", fake_next_batch)
+    monkeypatch.setattr(dedup_script, "_load_story_members", fake_load)
+
+    uow = Mock()
+    findings = deduplicate_stories(uow, days=None, dry_run=False, batch_size=2)
+
+    assert seen_after_ids == [0, 20, 30]
+    assert [(f.story_id, f.article_id, f.canonical_article_id) for f in findings] == [
+        (10, 2, 1),
+        (30, 5, 4),
+    ]
+    assert uow.stories.remove_memberships.call_count == 2
+    assert uow.articles.record_duplicates.call_count == 2

@@ -12,6 +12,7 @@ representation; syndication discounting belongs to ranking.
 
 from __future__ import annotations
 
+from array import array
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime
@@ -23,7 +24,10 @@ import re
 import unicodedata
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
-DEDUP_WINDOW_DAYS = 3
+# Same-provider reposts, slug edits, and "(dopolnjeno)" updates happen within
+# hours; a 1-day window keeps the scraper's in-memory index small under tight
+# container memory caps.
+DEDUP_WINDOW_DAYS = 1
 
 REASON_CANONICAL_URL = "canonical_url"
 REASON_TITLE = "title"
@@ -98,7 +102,6 @@ _TRACKING_PARAMS = frozenset(
         "ns_linkname",
         "ns_fee",
         "spm",
-        "s",
         "share",
     }
 )
@@ -145,22 +148,29 @@ class DuplicateMatch:
     similarity: float
 
 
-@dataclass(frozen=True)
-class _Fingerprint:
+@dataclass(frozen=True, slots=True)
+class Fingerprint:
+    """Compact per-article representation kept in memory for deduplication.
+
+    Stores hashed word/shingle sets (``frozenset[int]``) and ``array('f')``
+    unit embeddings instead of raw text, 5-tuples of strings, or boxed Python
+    float tuples so thousands of articles fit in a few megabytes.
+    """
+
     article_id: int | None
     url: str
     provider_key: str
     canonical_url: str
     norm_title: str
-    title_tokens: tuple[str, ...]
-    title_token_set: frozenset[str]
-    body_tokens: tuple[str, ...]
-    body_token_set: frozenset[str]
-    body_shingles: frozenset[tuple[str, ...]]
-    lead_tokens: tuple[str, ...]
-    lead_token_set: frozenset[str]
-    lead_shingles: frozenset[tuple[str, ...]]
-    unit_embedding: tuple[float, ...] | None
+    title_token_count: int
+    title_token_hashes: frozenset[int]
+    body_token_count: int
+    body_token_hashes: frozenset[int]
+    body_shingles: frozenset[int]
+    lead_token_count: int
+    lead_token_hashes: frozenset[int]
+    lead_shingles: frozenset[int]
+    unit_embedding: array | None
 
 
 def canonicalize_url(url: str) -> str:
@@ -234,23 +244,24 @@ def tokenize(text: str | None) -> tuple[str, ...]:
     return tuple(_TOKEN_RE.findall(_fold(stripped)))
 
 
-def _make_shingles(tokens: tuple[str, ...], size: int) -> frozenset[tuple[str, ...]]:
+def _make_shingle_hashes(tokens: tuple[str, ...], size: int) -> frozenset[int]:
     if len(tokens) < size:
         return frozenset()
-    return frozenset(tokens[i : i + size] for i in range(len(tokens) - size + 1))
+    return frozenset(hash(tokens[i : i + size]) for i in range(len(tokens) - size + 1))
 
 
-def _normalize_embedding(embedding: Sequence[float] | None) -> tuple[float, ...] | None:
+def _normalize_embedding(embedding: Sequence[float] | None) -> array | None:
     if not embedding:
         return None
-    vec = tuple(float(v) for v in embedding)
+    vec = [float(v) for v in embedding]
     norm = math.sqrt(sum(map(operator.mul, vec, vec)))
     if norm == 0.0 or not math.isfinite(norm):
         return None
-    return tuple(v / norm for v in vec)
+    inv = 1.0 / norm
+    return array("f", (v * inv for v in vec))
 
 
-def _jaccard(a: frozenset[str], b: frozenset[str]) -> float:
+def _jaccard(a: frozenset[int], b: frozenset[int]) -> float:
     if not a or not b:
         return 0.0
     union = len(a | b)
@@ -259,9 +270,7 @@ def _jaccard(a: frozenset[str], b: frozenset[str]) -> float:
     return len(a & b) / union
 
 
-def _shingle_containment(
-    a: frozenset[tuple[str, ...]], b: frozenset[tuple[str, ...]]
-) -> float:
+def _shingle_containment(a: frozenset[int], b: frozenset[int]) -> float:
     if not a or not b:
         return 0.0
     denom = min(len(a), len(b))
@@ -270,48 +279,64 @@ def _shingle_containment(
     return len(a & b) / denom
 
 
-def _title_similarity(a: _Fingerprint, b: _Fingerprint) -> float:
+def _title_similarity(a: Fingerprint, b: Fingerprint) -> float:
     if not a.norm_title or not b.norm_title:
         return 0.0
     if a.norm_title == b.norm_title:
         return 1.0
-    tok = _jaccard(a.title_token_set, b.title_token_set)
+    tok = _jaccard(a.title_token_hashes, b.title_token_hashes)
     seq = SequenceMatcher(None, a.norm_title, b.norm_title).ratio()
     return max(tok, seq)
 
 
-def _cosine(a: tuple[float, ...] | None, b: tuple[float, ...] | None) -> float | None:
+def _cosine(a: array | None, b: array | None) -> float | None:
     if a is None or b is None or len(a) != len(b):
         return None
     return float(sum(map(operator.mul, a, b)))
 
 
-def _fingerprint(article: DedupArticle) -> _Fingerprint:
+def make_fingerprint(article: DedupArticle) -> Fingerprint:
+    """Build a compact deduplication fingerprint for ``article``."""
     norm_title = normalize_title(article.title)
     title_tokens = tuple(norm_title.split()) if norm_title else ()
     body_tokens = tokenize(article.content)
     lead_parts = [part for part in (article.deck, article.summary) if part]
     lead_tokens = tokenize(" ".join(lead_parts)) if lead_parts else ()
-    return _Fingerprint(
+    return Fingerprint(
         article_id=article.article_id,
         url=article.url,
         provider_key=article.provider_key,
         canonical_url=canonicalize_url(article.url),
         norm_title=norm_title,
-        title_tokens=title_tokens,
-        title_token_set=frozenset(title_tokens),
-        body_tokens=body_tokens,
-        body_token_set=frozenset(body_tokens),
-        body_shingles=_make_shingles(body_tokens, CONTENT_SHINGLE_SIZE),
-        lead_tokens=lead_tokens,
-        lead_token_set=frozenset(lead_tokens),
-        lead_shingles=_make_shingles(lead_tokens, NEAR_TITLE_LEAD_SHINGLE_SIZE),
+        title_token_count=len(title_tokens),
+        title_token_hashes=frozenset(hash(t) for t in title_tokens),
+        body_token_count=len(body_tokens),
+        body_token_hashes=frozenset(hash(t) for t in body_tokens),
+        body_shingles=_make_shingle_hashes(body_tokens, CONTENT_SHINGLE_SIZE),
+        lead_token_count=len(lead_tokens),
+        lead_token_hashes=frozenset(hash(t) for t in lead_tokens),
+        lead_shingles=_make_shingle_hashes(lead_tokens, NEAR_TITLE_LEAD_SHINGLE_SIZE),
         unit_embedding=_normalize_embedding(article.embedding),
     )
 
 
+def _pick_stronger(
+    first: DuplicateMatch | None, second: DuplicateMatch | None
+) -> DuplicateMatch | None:
+    if first is None:
+        return second
+    if second is None:
+        return first
+    if (_REASON_PRIORITY[second.reason], second.similarity) > (
+        _REASON_PRIORITY[first.reason],
+        first.similarity,
+    ):
+        return second
+    return first
+
+
 def _compare_fingerprints(
-    candidate: _Fingerprint, existing: _Fingerprint
+    candidate: Fingerprint, existing: Fingerprint
 ) -> DuplicateMatch | None:
     if candidate.provider_key != existing.provider_key:
         return None
@@ -355,18 +380,18 @@ def _compare_fingerprints(
 
     # 3. Specific normalized title match (exact or near-identical with text corroboration).
     both_specific_titles = (
-        len(candidate.title_tokens) >= MIN_SPECIFIC_TITLE_TOKENS
+        candidate.title_token_count >= MIN_SPECIFIC_TITLE_TOKENS
         and len(candidate.norm_title) >= MIN_SPECIFIC_TITLE_CHARS
-        and len(existing.title_tokens) >= MIN_SPECIFIC_TITLE_TOKENS
+        and existing.title_token_count >= MIN_SPECIFIC_TITLE_TOKENS
         and len(existing.norm_title) >= MIN_SPECIFIC_TITLE_CHARS
     )
     if both_specific_titles:
         if candidate.norm_title == existing.norm_title:
             if (
-                len(candidate.body_tokens) >= TITLE_DISJOINT_BODY_TOKENS
-                and len(existing.body_tokens) >= TITLE_DISJOINT_BODY_TOKENS
+                candidate.body_token_count >= TITLE_DISJOINT_BODY_TOKENS
+                and existing.body_token_count >= TITLE_DISJOINT_BODY_TOKENS
             ):
-                body_jaccard = _jaccard(candidate.body_token_set, existing.body_token_set)
+                body_jaccard = _jaccard(candidate.body_token_hashes, existing.body_token_hashes)
                 body_contain = _shingle_containment(
                     candidate.body_shingles, existing.body_shingles
                 )
@@ -381,10 +406,10 @@ def _compare_fingerprints(
                         similarity=1.0,
                     )
             elif (
-                len(candidate.lead_tokens) >= TITLE_DISJOINT_LEAD_TOKENS
-                and len(existing.lead_tokens) >= TITLE_DISJOINT_LEAD_TOKENS
+                candidate.lead_token_count >= TITLE_DISJOINT_LEAD_TOKENS
+                and existing.lead_token_count >= TITLE_DISJOINT_LEAD_TOKENS
             ):
-                lead_jaccard = _jaccard(candidate.lead_token_set, existing.lead_token_set)
+                lead_jaccard = _jaccard(candidate.lead_token_hashes, existing.lead_token_hashes)
                 if lead_jaccard >= TITLE_DISJOINT_LEAD_JACCARD:
                     return DuplicateMatch(
                         canonical_article_id=existing.article_id,
@@ -401,19 +426,19 @@ def _compare_fingerprints(
                 )
         elif title_sim >= NEAR_TITLE_THRESHOLD:
             lead_match = (
-                len(candidate.lead_tokens) >= NEAR_TITLE_LEAD_MIN_TOKENS
-                and len(existing.lead_tokens) >= NEAR_TITLE_LEAD_MIN_TOKENS
+                candidate.lead_token_count >= NEAR_TITLE_LEAD_MIN_TOKENS
+                and existing.lead_token_count >= NEAR_TITLE_LEAD_MIN_TOKENS
                 and (
-                    _jaccard(candidate.lead_token_set, existing.lead_token_set)
+                    _jaccard(candidate.lead_token_hashes, existing.lead_token_hashes)
                     >= NEAR_TITLE_LEAD_JACCARD
                     or _shingle_containment(candidate.lead_shingles, existing.lead_shingles)
                     >= NEAR_TITLE_LEAD_SHINGLE_CONTAINMENT
                 )
             )
             body_match = (
-                len(candidate.body_tokens) >= NEAR_TITLE_BODY_MIN_TOKENS
-                and len(existing.body_tokens) >= NEAR_TITLE_BODY_MIN_TOKENS
-                and _jaccard(candidate.body_token_set, existing.body_token_set)
+                candidate.body_token_count >= NEAR_TITLE_BODY_MIN_TOKENS
+                and existing.body_token_count >= NEAR_TITLE_BODY_MIN_TOKENS
+                and _jaccard(candidate.body_token_hashes, existing.body_token_hashes)
                 >= NEAR_TITLE_BODY_JACCARD
             )
             if lead_match or body_match:
@@ -427,7 +452,7 @@ def _compare_fingerprints(
     # 4. Semantic near-duplicate via embedding cosine (same provider, within window).
     cos = _cosine(candidate.unit_embedding, existing.unit_embedding)
     if cos is not None and cos >= EMBEDDING_CORROBORATED_THRESHOLD:
-        body_jaccard = _jaccard(candidate.body_token_set, existing.body_token_set)
+        body_jaccard = _jaccard(candidate.body_token_hashes, existing.body_token_hashes)
         body_contain = _shingle_containment(candidate.body_shingles, existing.body_shingles)
         # Two long, differently written articles from the same provider are distinct
         # reports even when short summaries embed closely.
@@ -446,7 +471,7 @@ def _compare_fingerprints(
                     reason=REASON_EMBEDDING,
                     similarity=cos,
                 )
-            lead_jaccard = _jaccard(candidate.lead_token_set, existing.lead_token_set)
+            lead_jaccard = _jaccard(candidate.lead_token_hashes, existing.lead_token_hashes)
             if (
                 title_sim >= EMBEDDING_CORROBORATED_TITLE_THRESHOLD
                 or lead_jaccard >= EMBEDDING_CORROBORATED_LEAD_JACCARD
@@ -466,20 +491,24 @@ def compare_articles(
     candidate: DedupArticle, existing: DedupArticle
 ) -> DuplicateMatch | None:
     """Compare one incoming article against one existing article."""
-    return _compare_fingerprints(_fingerprint(candidate), _fingerprint(existing))
+    return _compare_fingerprints(make_fingerprint(candidate), make_fingerprint(existing))
 
 
 class DedupIndex:
-    """In-memory index of recent articles partitioned by news provider."""
+    """In-memory index of recent article fingerprints partitioned by news provider."""
 
     def __init__(self, articles: Sequence[DedupArticle] = ()) -> None:
-        self._by_provider: dict[str, list[_Fingerprint]] = {}
-        self._by_canonical_url: dict[tuple[str, str], _Fingerprint] = {}
+        self._by_provider: dict[str, list[Fingerprint]] = {}
+        self._by_canonical_url: dict[tuple[str, str], Fingerprint] = {}
         for article in articles:
             self.add(article)
 
-    def add(self, article: DedupArticle) -> None:
-        fp = _fingerprint(article)
+    def add(self, article: DedupArticle) -> Fingerprint:
+        fp = make_fingerprint(article)
+        self.add_fingerprint(fp)
+        return fp
+
+    def add_fingerprint(self, fp: Fingerprint) -> None:
         self._by_provider.setdefault(fp.provider_key, []).append(fp)
         if fp.canonical_url:
             self._by_canonical_url.setdefault((fp.provider_key, fp.canonical_url), fp)
@@ -501,9 +530,11 @@ class DedupIndex:
             similarity=1.0,
         )
 
-    def find_duplicate(self, article: DedupArticle) -> DuplicateMatch | None:
+    def find_duplicate(
+        self, article: DedupArticle | Fingerprint
+    ) -> DuplicateMatch | None:
         """Return the strongest same-provider duplicate match for ``article``, or None."""
-        fp = _fingerprint(article)
+        fp = article if isinstance(article, Fingerprint) else make_fingerprint(article)
         if fp.canonical_url:
             url_hit = self._by_canonical_url.get((fp.provider_key, fp.canonical_url))
             if url_hit is not None:
@@ -516,15 +547,19 @@ class DedupIndex:
 
         best: DuplicateMatch | None = None
         for existing in self._by_provider.get(fp.provider_key, ()):
-            match = _compare_fingerprints(fp, existing)
-            if match is None:
-                continue
-            if best is None or (
-                _REASON_PRIORITY[match.reason],
-                match.similarity,
-            ) > (
-                _REASON_PRIORITY[best.reason],
-                best.similarity,
-            ):
-                best = match
+            best = _pick_stronger(best, _compare_fingerprints(fp, existing))
         return best
+
+
+def find_duplicate_across(
+    article: DedupArticle | Fingerprint, *indexes: DedupIndex
+) -> DuplicateMatch | None:
+    """Fingerprint ``article`` once and return the strongest match across ``indexes``."""
+    fp = article if isinstance(article, Fingerprint) else make_fingerprint(article)
+    best: DuplicateMatch | None = None
+    for index in indexes:
+        match = index.find_duplicate(fp)
+        if match is not None and match.reason == REASON_CANONICAL_URL:
+            return match
+        best = _pick_stronger(best, match)
+    return best

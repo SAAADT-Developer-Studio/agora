@@ -21,6 +21,8 @@ from database.dedup import DedupArticle, DedupIndex
 from database.schema import Article, ArticleDuplicate, Story, StoryArticle
 from database.unit_of_work import UnitOfWork, database_session
 
+STORY_BATCH_SIZE = 200
+
 logger = logging.getLogger(__name__)
 
 
@@ -71,13 +73,29 @@ def find_story_duplicates(
     return findings
 
 
-def deduplicate_stories(
+def _next_story_id_batch(
     uow: UnitOfWork,
     *,
-    days: int | None = 14,
-    dry_run: bool = False,
-) -> list[StoryDuplicateFinding]:
-    """Scan stories and remove duplicate same-provider memberships."""
+    since: datetime | None,
+    after_id: int,
+    batch_size: int,
+) -> list[int]:
+    stmt = (
+        select(Story.id)
+        .where(Story.merged_into_story_id.is_(None), Story.id > after_id)
+        .order_by(Story.id.asc())
+        .limit(batch_size)
+    )
+    if since is not None:
+        stmt = stmt.where(Story.last_article_published_at >= since)
+    return list(uow.session.scalars(stmt).all())
+
+
+def _load_story_members(
+    uow: UnitOfWork, story_ids: Sequence[int]
+) -> dict[int, list[DedupArticle]]:
+    if not story_ids:
+        return {}
     stmt = (
         select(
             StoryArticle.story_id,
@@ -92,17 +110,23 @@ def deduplicate_stories(
             Article.published_at,
         )
         .join(Article, Article.id == StoryArticle.article_id)
-        .join(Story, Story.id == StoryArticle.story_id)
-        .where(Story.merged_into_story_id.is_(None))
+        .where(StoryArticle.story_id.in_(list(story_ids)))
+        .order_by(StoryArticle.story_id.asc(), Article.published_at.asc(), Article.id.asc())
     )
-    if days is not None:
-        since = datetime.now(timezone.utc) - timedelta(days=days)
-        stmt = stmt.where(Story.last_article_published_at >= since)
-    stmt = stmt.order_by(StoryArticle.story_id.asc(), Article.published_at.asc(), Article.id.asc())
-
     by_story: dict[int, list[DedupArticle]] = defaultdict(list)
     for row in uow.session.execute(stmt).tuples().all():
-        story_id, article_id, url, provider_key, title, deck, summary, content, embedding, published_at = row
+        (
+            story_id,
+            article_id,
+            url,
+            provider_key,
+            title,
+            deck,
+            summary,
+            content,
+            embedding,
+            published_at,
+        ) = row
         by_story[story_id].append(
             DedupArticle(
                 article_id=article_id,
@@ -116,43 +140,75 @@ def deduplicate_stories(
                 published_at=published_at,
             )
         )
+    return by_story
 
+
+def deduplicate_stories(
+    uow: UnitOfWork,
+    *,
+    days: int | None = 14,
+    dry_run: bool = False,
+    batch_size: int = STORY_BATCH_SIZE,
+) -> list[StoryDuplicateFinding]:
+    """Scan stories in bounded ``story.id`` pages and remove duplicate same-provider memberships."""
+    if batch_size < 1:
+        raise ValueError("batch_size must be positive")
+    since = datetime.now(timezone.utc) - timedelta(days=days) if days is not None else None
+
+    after_id = 0
+    scanned_stories = 0
     all_findings: list[StoryDuplicateFinding] = []
-    for story_id, members in by_story.items():
-        if len(members) < 2:
-            continue
-        findings = find_story_duplicates(story_id, members)
-        for finding in findings:
-            logger.info(
-                "Story %d duplicate: article %d -> %d [%s] (%s, sim=%.3f) %s",
-                finding.story_id,
-                finding.article_id,
-                finding.canonical_article_id,
-                finding.provider_key,
-                finding.reason,
-                finding.similarity,
-                finding.url,
-            )
-        all_findings.extend(findings)
 
-    if not dry_run and all_findings:
-        uow.stories.remove_memberships([f.article_id for f in all_findings])
-        uow.articles.record_duplicates(
-            [
-                ArticleDuplicate(
-                    url=f.url,
-                    canonical_article_id=f.canonical_article_id,
-                    news_provider_key=f.provider_key,
-                    reason=f.reason,
-                    similarity=f.similarity,
-                )
-                for f in all_findings
-            ]
+    while True:
+        story_ids = _next_story_id_batch(
+            uow, since=since, after_id=after_id, batch_size=batch_size
         )
+        if not story_ids:
+            break
+        after_id = story_ids[-1]
+        by_story = _load_story_members(uow, story_ids)
+        scanned_stories += len(by_story)
+
+        batch_findings: list[StoryDuplicateFinding] = []
+        for story_id in story_ids:
+            members = by_story.get(story_id)
+            if not members or len(members) < 2:
+                continue
+            findings = find_story_duplicates(story_id, members)
+            for finding in findings:
+                logger.info(
+                    "Story %d duplicate: article %d -> %d [%s] (%s, sim=%.3f) %s",
+                    finding.story_id,
+                    finding.article_id,
+                    finding.canonical_article_id,
+                    finding.provider_key,
+                    finding.reason,
+                    finding.similarity,
+                    finding.url,
+                )
+            batch_findings.extend(findings)
+
+        if not dry_run and batch_findings:
+            uow.stories.remove_memberships([f.article_id for f in batch_findings])
+            uow.articles.record_duplicates(
+                [
+                    ArticleDuplicate(
+                        url=f.url,
+                        canonical_article_id=f.canonical_article_id,
+                        news_provider_key=f.provider_key,
+                        reason=f.reason,
+                        similarity=f.similarity,
+                    )
+                    for f in batch_findings
+                ]
+            )
+            uow.session.flush()
+
+        all_findings.extend(batch_findings)
 
     logger.info(
         "Scanned %d stories; %s %d duplicate membership(s)",
-        len(by_story),
+        scanned_stories,
         "would remove" if dry_run else "removed",
         len(all_findings),
     )

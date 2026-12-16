@@ -24,8 +24,12 @@ from app.services import ArticleService
 from app.utils.concurrency import run_concurrently_with_limit
 from database.dedup import (
     DEDUP_WINDOW_DAYS,
+    REASON_CANONICAL_URL,
     DedupArticle,
     DedupIndex,
+    canonicalize_url,
+    find_duplicate_across,
+    make_fingerprint,
 )
 from database.schema import Article, ArticleDuplicate
 from database.unit_of_work import UnitOfWork, database_session
@@ -143,7 +147,7 @@ async def process(
         logging.info(f"Found {len(new_article_metadatas)} new articles")
 
         pending_duplicates: list[_PendingDuplicate] = []
-        recent_dedup_articles: list[DedupArticle] = []
+        db_index = DedupIndex()
 
         if new_article_metadatas:
             since = first_seen_at - timedelta(days=DEDUP_WINDOW_DAYS)
@@ -151,13 +155,15 @@ async def process(
             recent_rows = uow.articles.get_recent_for_dedup(
                 since, provider_keys=active_providers
             )
-            recent_dedup_articles = [_dedup_article_from_db(row) for row in recent_rows]
+            for row in recent_rows:
+                db_index.add(_dedup_article_from_db(row))
+            del recent_rows
 
         # Pre-extraction canonical URL deduplication (tracking params, http/https, www, fragments).
-        url_index = DedupIndex(recent_dedup_articles)
+        batch_canonical_urls: dict[tuple[str, str], str] = {}
         to_extract: list[ArticleMetadata] = []
         for article_metadata in new_article_metadatas:
-            match = url_index.find_canonical_url_duplicate(
+            match = db_index.find_canonical_url_duplicate(
                 article_metadata.provider_key, article_metadata.link
             )
             if match is not None:
@@ -179,16 +185,32 @@ async def process(
                     )
                 )
                 continue
-            url_index.add(
-                DedupArticle(
-                    article_id=None,
-                    url=article_metadata.link,
-                    provider_key=article_metadata.provider_key,
-                    title=article_metadata.title,
-                    published_at=article_metadata.published_at,
+            canonical = canonicalize_url(article_metadata.link)
+            url_key = (article_metadata.provider_key, canonical)
+            if canonical and url_key in batch_canonical_urls:
+                canonical_url = batch_canonical_urls[url_key]
+                logging.info(
+                    "Skipping duplicate article (%s) [%s] %s -> %s",
+                    REASON_CANONICAL_URL,
+                    article_metadata.provider_key,
+                    article_metadata.link,
+                    canonical_url,
                 )
-            )
+                pending_duplicates.append(
+                    _PendingDuplicate(
+                        url=article_metadata.link,
+                        news_provider_key=article_metadata.provider_key,
+                        canonical_article_id=None,
+                        canonical_url=canonical_url,
+                        reason=REASON_CANONICAL_URL,
+                        similarity=1.0,
+                    )
+                )
+                continue
+            if canonical:
+                batch_canonical_urls[url_key] = article_metadata.link
             to_extract.append(article_metadata)
+        del batch_canonical_urls
 
         tasks = [
             extract_article(article_metadata, providers_map[article_metadata.provider_key])
@@ -198,7 +220,7 @@ async def process(
 
         # Stage 1 (pre-LLM): deduplicate by body shingles and normalized title/lead
         # before spending LLM analysis, embedding, or stock-image calls.
-        stage1_index = DedupIndex(recent_dedup_articles)
+        stage1_batch_index = DedupIndex()
         stage1_metadatas: list[ArticleMetadata] = []
         stage1_extracted: list[ExtractedArticle | None] = []
         for article_metadata, extracted_article in sorted(
@@ -207,18 +229,20 @@ async def process(
             title = article_metadata.title or (
                 extracted_article.title if extracted_article else ""
             )
-            candidate = DedupArticle(
-                article_id=None,
-                url=article_metadata.link,
-                provider_key=article_metadata.provider_key,
-                title=title,
-                deck=extracted_article.deck if extracted_article else None,
-                summary=article_metadata.summary,
-                content=extracted_article.content if extracted_article else None,
-                embedding=None,
-                published_at=article_metadata.published_at,
+            fp = make_fingerprint(
+                DedupArticle(
+                    article_id=None,
+                    url=article_metadata.link,
+                    provider_key=article_metadata.provider_key,
+                    title=title,
+                    deck=extracted_article.deck if extracted_article else None,
+                    summary=article_metadata.summary,
+                    content=extracted_article.content if extracted_article else None,
+                    embedding=None,
+                    published_at=article_metadata.published_at,
+                )
             )
-            match = stage1_index.find_duplicate(candidate)
+            match = find_duplicate_across(fp, db_index, stage1_batch_index)
             if match is not None:
                 logging.info(
                     "Skipping duplicate article (%s, sim=%.3f) [%s] %s -> %s",
@@ -239,9 +263,10 @@ async def process(
                     )
                 )
                 continue
-            stage1_index.add(candidate)
+            stage1_batch_index.add_fingerprint(fp)
             stage1_metadatas.append(article_metadata)
             stage1_extracted.append(extracted_article)
+        del stage1_batch_index
 
         articles: list[Article] = []
         if stage1_metadatas:
@@ -272,7 +297,7 @@ async def process(
 
                 # Stage 2 (post-embedding): catch near-duplicates with rewritten headlines
                 # or missing bodies (e.g. STA, paywalled teasers) using semantic similarity.
-                stage2_index = DedupIndex(recent_dedup_articles)
+                stage2_batch_index = DedupIndex()
                 for (
                     article_metadata,
                     extracted_article,
@@ -289,18 +314,20 @@ async def process(
                     title = article_metadata.title or (
                         extracted_article.title if extracted_article else ""
                     )
-                    candidate = DedupArticle(
-                        article_id=None,
-                        url=article_metadata.link,
-                        provider_key=article_metadata.provider_key,
-                        title=title,
-                        deck=extracted_article.deck if extracted_article else None,
-                        summary=article_analysis.summary,
-                        content=extracted_article.content if extracted_article else None,
-                        embedding=embedding,
-                        published_at=article_metadata.published_at,
+                    fp = make_fingerprint(
+                        DedupArticle(
+                            article_id=None,
+                            url=article_metadata.link,
+                            provider_key=article_metadata.provider_key,
+                            title=title,
+                            deck=extracted_article.deck if extracted_article else None,
+                            summary=article_analysis.summary,
+                            content=extracted_article.content if extracted_article else None,
+                            embedding=embedding,
+                            published_at=article_metadata.published_at,
+                        )
                     )
-                    match = stage2_index.find_duplicate(candidate)
+                    match = find_duplicate_across(fp, db_index, stage2_batch_index)
                     if match is not None:
                         logging.info(
                             "Skipping near-duplicate article (%s, sim=%.3f) [%s] %s -> %s",
@@ -321,7 +348,7 @@ async def process(
                             )
                         )
                         continue
-                    stage2_index.add(candidate)
+                    stage2_batch_index.add_fingerprint(fp)
 
                     image_urls = []
                     if article_analysis.mentions_minors is not True:
@@ -349,6 +376,7 @@ async def process(
                     )
                     logging.debug("prepared article %s", article_metadata.link)
                     articles.append(article)
+                del stage2_batch_index
 
         ArticleService.bulk_create_articles(articles, uow)
         uow.session.flush()

@@ -1,7 +1,7 @@
 from datetime import datetime, timedelta, timezone
 import logging
 
-from database.dedup import DedupArticle, DedupIndex
+from database.dedup import DedupArticle, DedupIndex, Fingerprint, make_fingerprint
 from database.schema import ArticleDuplicate, Story, StoryArticle, StorySummary
 from database.unit_of_work import UnitOfWork, database_session
 
@@ -31,12 +31,15 @@ def run() -> None:
 
 def _assign_unassigned(uow: UnitOfWork) -> None:
     since = datetime.now(timezone.utc) - timedelta(days=WINDOW_DAYS)
-    assigned = uow.stories.get_assigned_since(since)
     unassigned = uow.stories.get_unassigned_since(since)
+    if not unassigned:
+        logger.info("No unassigned articles in the %d-day window", WINDOW_DAYS)
+        return
 
+    assigned = uow.stories.get_assigned_since(since)
     index = NeighborIndex()
     dedup = DedupIndex()
-    story_dedup_articles: dict[int, list[DedupArticle]] = {}
+    story_fingerprints: dict[int, list[Fingerprint]] = {}
     story_ids = list({row.story_id for row in assigned})
     stories = uow.stories.get_by_ids(story_ids)
     for row in assigned:
@@ -49,27 +52,26 @@ def _assign_unassigned(uow: UnitOfWork) -> None:
             published_at=row.published_at,
             is_seed=row.method == SEED,
         )
-        dedup_article = DedupArticle(
-            article_id=row.article_id,
-            url=row.url,
-            provider_key=row.news_provider_key,
-            title=row.title,
-            deck=row.deck,
-            summary=row.summary,
-            content=row.content,
-            embedding=row.embedding,
-            published_at=row.published_at,
+        fp = dedup.add(
+            DedupArticle(
+                article_id=row.article_id,
+                url=row.url,
+                provider_key=row.news_provider_key,
+                title=row.title,
+                deck=row.deck,
+                summary=row.summary,
+                content=row.content,
+                embedding=row.embedding,
+                published_at=row.published_at,
+            )
         )
-        dedup.add(dedup_article)
-        story_dedup_articles.setdefault(row.story_id, []).append(dedup_article)
+        story_fingerprints.setdefault(row.story_id, []).append(fp)
+    del assigned
+
     for story_id, stored in uow.stories.latest_summaries(story_ids).items():
         index.set_brief(
             story_id, stored.title, [bullet.text for bullet in bullets_from_json(stored.bullets)]
         )
-
-    if not unassigned:
-        logger.info("No unassigned articles in the %d-day window", WINDOW_DAYS)
-        return
 
     changed: set[int] = set()
     seeded = 0
@@ -78,18 +80,20 @@ def _assign_unassigned(uow: UnitOfWork) -> None:
     duplicates = 0
     suppressed: list[ArticleDuplicate] = []
     for article in unassigned:
-        dedup_candidate = DedupArticle(
-            article_id=article.id,
-            url=article.url,
-            provider_key=article.news_provider_key,
-            title=article.title,
-            deck=article.deck,
-            summary=article.summary,
-            content=article.content,
-            embedding=article.embedding,
-            published_at=article.published_at,
+        fp = make_fingerprint(
+            DedupArticle(
+                article_id=article.id,
+                url=article.url,
+                provider_key=article.news_provider_key,
+                title=article.title,
+                deck=article.deck,
+                summary=article.summary,
+                content=article.content,
+                embedding=article.embedding,
+                published_at=article.published_at,
+            )
         )
-        dup_match = dedup.find_duplicate(dedup_candidate)
+        dup_match = dedup.find_duplicate(fp)
         if dup_match is not None and dup_match.canonical_article_id is not None:
             logger.info(
                 "Skipping duplicate article %s (%s, sim=%.3f) [%s] -> canonical %s",
@@ -155,8 +159,8 @@ def _assign_unassigned(uow: UnitOfWork) -> None:
             published_at=article.published_at,
             is_seed=assignment.story_id is None,
         )
-        dedup.add(dedup_candidate)
-        story_dedup_articles.setdefault(story.id, []).append(dedup_candidate)
+        dedup.add_fingerprint(fp)
+        story_fingerprints.setdefault(story.id, []).append(fp)
         changed.add(story.id)
         _refresh_summary(uow, story, index)
 
@@ -171,7 +175,7 @@ def _assign_unassigned(uow: UnitOfWork) -> None:
         llm,
         duplicates,
     )
-    _merge_duplicates(uow, index, stories, changed, story_dedup_articles)
+    _merge_duplicates(uow, index, stories, changed, story_fingerprints)
 
 
 def _deduplicate_merged_members(
@@ -179,17 +183,19 @@ def _deduplicate_merged_members(
     index: NeighborIndex,
     keep_story_id: int,
     drop_story_id: int,
-    story_dedup_articles: dict[int, list[DedupArticle]],
+    story_fingerprints: dict[int, list[Fingerprint]],
 ) -> None:
     """Remove any moved ``drop`` articles that duplicate a same-provider article in ``keep``."""
-    keep_articles = story_dedup_articles.setdefault(keep_story_id, [])
-    drop_articles = story_dedup_articles.pop(drop_story_id, [])
-    if not drop_articles:
+    keep_fps = story_fingerprints.setdefault(keep_story_id, [])
+    drop_fps = story_fingerprints.pop(drop_story_id, [])
+    if not drop_fps:
         return
-    keep_index = DedupIndex(keep_articles)
+    keep_index = DedupIndex()
+    for fp in keep_fps:
+        keep_index.add_fingerprint(fp)
     duplicate_ids: list[int] = []
     duplicate_rows: list[ArticleDuplicate] = []
-    for moved in drop_articles:
+    for moved in drop_fps:
         match = keep_index.find_duplicate(moved)
         if (
             match is not None
@@ -216,8 +222,8 @@ def _deduplicate_merged_members(
                 )
             )
             continue
-        keep_index.add(moved)
-        keep_articles.append(moved)
+        keep_index.add_fingerprint(moved)
+        keep_fps.append(moved)
 
     if duplicate_ids:
         uow.stories.remove_memberships(duplicate_ids)
@@ -230,7 +236,7 @@ def _merge_duplicates(
     index: NeighborIndex,
     stories: dict[int, Story],
     changed: set[int],
-    story_dedup_articles: dict[int, list[DedupArticle]] | None = None,
+    story_fingerprints: dict[int, list[Fingerprint]] | None = None,
 ) -> None:
     """Merge stories that cover the same event, e.g. after two seeds grew side by side.
 
@@ -254,8 +260,8 @@ def _merge_duplicates(
         drop = stories[pair.drop_story_id]
         uow.stories.merge(drop, keep)
         index.move(drop.id, keep.id)
-        if story_dedup_articles is not None:
-            _deduplicate_merged_members(uow, index, keep.id, drop.id, story_dedup_articles)
+        if story_fingerprints is not None:
+            _deduplicate_merged_members(uow, index, keep.id, drop.id, story_fingerprints)
         merged.add(drop.id)
         logger.info(
             "Merged story %s into %s (centroid cosine %.3f)", drop.id, keep.id, pair.similarity

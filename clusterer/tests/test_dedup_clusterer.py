@@ -7,7 +7,7 @@ os.environ.setdefault("DATABASE_URL", "postgresql://test.invalid/example")
 
 from clusterer import run as run_module
 from clusterer.assign import COSINE, SEED, NeighborIndex
-from database.dedup import REASON_CONTENT, REASON_TITLE, DedupArticle
+from database.dedup import REASON_CONTENT, REASON_TITLE, DedupArticle, make_fingerprint
 from database.repositories import AssignedArticle
 from database.schema import Story
 
@@ -134,39 +134,47 @@ def test_merge_duplicates_removes_same_provider_duplicate_articles(monkeypatch) 
     index.add(article_id=3, story_id=20, embedding=[1.0, 0.0], title="Vlada sprejela proračun za leto (VIDEO)")
     index.add(article_id=4, story_id=20, embedding=[1.0, 0.0], title="Tretji medij o proračunu")
 
-    story_dedup_articles = {
+    story_fingerprints = {
         10: [
-            DedupArticle(
-                article_id=1,
-                url="https://24ur.com/a",
-                provider_key="24ur",
-                title="Vlada sprejela proračun za leto",
-                embedding=[1.0, 0.0],
+            make_fingerprint(
+                DedupArticle(
+                    article_id=1,
+                    url="https://24ur.com/a",
+                    provider_key="24ur",
+                    title="Vlada sprejela proračun za leto",
+                    embedding=[1.0, 0.0],
+                )
             ),
-            DedupArticle(
-                article_id=2,
-                url="https://delo.si/a",
-                provider_key="delo",
-                title="Drugi medij o proračunu",
-                embedding=[1.0, 0.0],
+            make_fingerprint(
+                DedupArticle(
+                    article_id=2,
+                    url="https://delo.si/a",
+                    provider_key="delo",
+                    title="Drugi medij o proračunu",
+                    embedding=[1.0, 0.0],
+                )
             ),
         ],
         20: [
             # Duplicate of article 1 from 24ur!
-            DedupArticle(
-                article_id=3,
-                url="https://24ur.com/a-video",
-                provider_key="24ur",
-                title="Vlada sprejela proračun za leto (VIDEO)",
-                embedding=[1.0, 0.0],
+            make_fingerprint(
+                DedupArticle(
+                    article_id=3,
+                    url="https://24ur.com/a-video",
+                    provider_key="24ur",
+                    title="Vlada sprejela proračun za leto (VIDEO)",
+                    embedding=[1.0, 0.0],
+                )
             ),
             # Distinct provider -> must survive merge!
-            DedupArticle(
-                article_id=4,
-                url="https://siol.net/a",
-                provider_key="siol",
-                title="Tretji medij o proračunu",
-                embedding=[1.0, 0.0],
+            make_fingerprint(
+                DedupArticle(
+                    article_id=4,
+                    url="https://siol.net/a",
+                    provider_key="siol",
+                    title="Tretji medij o proračunu",
+                    embedding=[1.0, 0.0],
+                )
             ),
         ],
     }
@@ -176,7 +184,7 @@ def test_merge_duplicates_removes_same_provider_duplicate_articles(monkeypatch) 
     monkeypatch.setattr(run_module, "_refresh_summary", Mock())
 
     run_module._merge_duplicates(
-        uow, index, {10: keep, 20: drop}, changed={20}, story_dedup_articles=story_dedup_articles
+        uow, index, {10: keep, 20: drop}, changed={20}, story_fingerprints=story_fingerprints
     )
 
     uow.stories.merge.assert_called_once_with(drop, keep)
@@ -188,3 +196,13 @@ def test_merge_duplicates_removes_same_provider_duplicate_articles(monkeypatch) 
     assert recorded.reason == REASON_TITLE
     assert index.size(10) == 3
     assert index.size(20) == 0
+
+
+def test_assign_unassigned_returns_early_without_loading_assigned_when_idle() -> None:
+    uow = Mock()
+    uow.stories.get_unassigned_since.return_value = []
+
+    run_module._assign_unassigned(uow)
+
+    uow.stories.get_assigned_since.assert_not_called()
+    uow.stories.get_by_ids.assert_not_called()
