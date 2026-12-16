@@ -83,8 +83,10 @@ _JUNK_PREFIXES = ("here is", "here's", "headline:", "title:", "naslov:", "naslov
 _WORD = re.compile(r"[^\W\d_]+(?:[-'’][^\W\d_]+)*")
 # Characters that end a sentence; the next word may be capitalized only by position.
 _SENTENCE_END = ".!?:…"
+# Opening quotes whose first word may be capitalized as a quote or work title.
+_QUOTES = "\"'„“”‚‘’«»‹›"
 # Quotes and brackets that can sit between a sentence end and the next word.
-_OPENERS = "\"'„“”‚‘’«»‹›([{–—- "
+_OPENERS = _QUOTES + "([{–—- "
 
 
 class _MissingKey(Exception):
@@ -255,12 +257,40 @@ def restore_capitalization(title: str, references: Sequence[str] = ()) -> str:
         last = match.end()
     parts.append(title[last:])
     repaired = "".join(parts)
-    for index, char in enumerate(repaired):
-        if char.isalpha():
-            if char.islower():
-                repaired = repaired[:index] + char.upper() + repaired[index + 1 :]
-            break
+    index = _first_capitalizable_index(repaired)
+    if index is not None and repaired[index].islower():
+        repaired = repaired[:index] + repaired[index].upper() + repaired[index + 1 :]
     return repaired
+
+
+def _first_capitalizable_index(text: str) -> int | None:
+    """Index of the headline's sentence-initial letter, or None when it starts with a number.
+
+    Numbers followed by a sentence-ending separator (e.g. ``2027: plače``) still
+    capitalize the word after the separator, while number-led phrases and
+    compounds (``64-letna voznica``, ``15 ljudi``) do not.
+    """
+    index = 0
+    length = len(text)
+    while index < length and (text[index].isspace() or text[index] in _OPENERS):
+        index += 1
+    if index >= length:
+        return None
+    if text[index].isalpha():
+        return index
+    if text[index].isdigit():
+        while index < length and (text[index].isdigit() or text[index] in ".,"):
+            index += 1
+        while index < length and text[index].isspace():
+            index += 1
+        if index < length and text[index] in _SENTENCE_END:
+            index += 1
+            while index < length and (text[index].isspace() or text[index] in _OPENERS):
+                index += 1
+            if index < length and text[index].isalpha():
+                return index
+        return None
+    return None
 
 
 def title_needs_repair(title: str, references: Sequence[str] = ()) -> bool:
@@ -297,7 +327,10 @@ def _casing_map(references: Sequence[str]) -> dict[str, str]:
 
 
 def _starts_sentence(text: str, position: int) -> bool:
-    before = text[:position].rstrip(_OPENERS)
+    prefix = text[:position].rstrip(" ")
+    if not prefix or prefix[-1] in _QUOTES:
+        return True
+    before = prefix.rstrip(_OPENERS)
     return not before or before[-1] in _SENTENCE_END
 
 
@@ -535,8 +568,8 @@ def _is_usable_title(text: str) -> bool:
         return False
     if text[0] in "#*-`>":
         return False
-    first_letter = next((char for char in text if char.isalpha()), "")
-    if first_letter.islower():
+    first_index = _first_capitalizable_index(text)
+    if first_index is not None and text[first_index].islower():
         return False
     lowered = text.casefold()
     if lowered.startswith(_JUNK_PREFIXES):

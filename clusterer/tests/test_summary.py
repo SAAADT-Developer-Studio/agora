@@ -387,6 +387,35 @@ def test_restore_capitalization_keeps_a_word_the_articles_mostly_write_lowercase
 def test_restore_capitalization_capitalizes_the_first_letter_without_references() -> None:
     assert restore_capitalization("«minimalna plača bo višja»") == "«Minimalna plača bo višja»"
     assert restore_capitalization("2027: plače višje") == "2027: Plače višje"
+    assert (
+        restore_capitalization("64-letna voznica huje poškodovana v prometni nesreči")
+        == "64-letna voznica huje poškodovana v prometni nesreči"
+    )
+    assert (
+        restore_capitalization("15-letnik v Berlinu ukradel avtobus")
+        == "15-letnik v Berlinu ukradel avtobus"
+    )
+    assert restore_capitalization("15 ljudi poškodovanih v nesreči") == "15 ljudi poškodovanih v nesreči"
+
+
+def test_restore_capitalization_ignores_quoted_title_starts() -> None:
+    references = [
+        "Zgodovinar Milko Mikola v knjigi 'Obračun s podjetniki 1945–1948' razkriva povojne ukrepe.",
+    ]
+    assert (
+        restore_capitalization(
+            "Zgodovinar milko mikola v knjigi razkriva povojni obračun s podjetniki", references
+        )
+        == "Zgodovinar Milko Mikola v knjigi razkriva povojni obračun s podjetniki"
+    )
+
+
+def test_parse_title_accepts_number_led_headlines() -> None:
+    assert summary._is_usable_title("64-letna voznica huje poškodovana v nesreči") is True
+    assert (
+        parse_title("64-letna voznica huje poškodovana v nesreči")
+        == "64-letna voznica huje poškodovana v nesreči"
+    )
 
 
 def test_title_needs_repair() -> None:
