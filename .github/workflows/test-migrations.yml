@@ -19,6 +19,9 @@ jobs:
     services:
       postgres:
         image: pgvector/pgvector:pg17 # Postgres 17 + pgvector, like the DigitalOcean cluster in infra/main.tf
+        credentials:
+          username: ${{ secrets.DOCKER_HUB_USERNAME }}
+          password: ${{ secrets.DOCKER_HUB_TOKEN }}
         env:
           POSTGRES_PASSWORD: test
           POSTGRES_DB: test
