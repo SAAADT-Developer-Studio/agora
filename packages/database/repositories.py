@@ -4,11 +4,13 @@ Separates concerns and provides clean abstractions for each entity.
 """
 
 from abc import ABC, abstractmethod  # in case we want to define the repository interface later
-from sqlalchemy import exists, func, or_, select, text, update
+from sqlalchemy import delete, exists, func, or_, select, text, update
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import Session, selectinload, load_only
 from .schema import (
     CLUSTER_V2_NEEDS_RANKING_EXPIRY,
     Article,
+    ArticleDuplicate,
     NewsProvider,
     Cluster,
     ClusterRun,
@@ -22,6 +24,18 @@ from datetime import datetime
 from typing import NamedTuple, Sequence
 
 
+class RecentDedupArticle(NamedTuple):
+    id: int
+    url: str
+    news_provider_key: str
+    title: str
+    deck: str | None
+    summary: str | None
+    content: str | None
+    embedding: list[float]
+    published_at: datetime
+
+
 class ArticleRepository:
     """Repository for Article entity operations."""
 
@@ -30,8 +44,71 @@ class ArticleRepository:
 
     def get_by_urls(self, urls: list[str]) -> set[str]:
         """Get URLs that already exist in the database."""
+        if not urls:
+            return set()
         query_results = self.session.query(Article.url).filter(Article.url.in_(urls)).all()
         return {result[0] for result in query_results}
+
+    def get_known_urls(self, urls: list[str]) -> set[str]:
+        """Get URLs already stored in ``article`` or suppressed in ``article_duplicate``."""
+        if not urls:
+            return set()
+        existing = set(
+            self.session.scalars(select(Article.url).where(Article.url.in_(urls))).all()
+        )
+        duplicates = set(
+            self.session.scalars(
+                select(ArticleDuplicate.url).where(ArticleDuplicate.url.in_(urls))
+            ).all()
+        )
+        return existing | duplicates
+
+    def get_recent_for_dedup(
+        self,
+        since: datetime,
+        provider_keys: Sequence[str] | None = None,
+    ) -> Sequence[RecentDedupArticle]:
+        """Load recent articles for same-provider deduplication."""
+        stmt = select(
+            Article.id,
+            Article.url,
+            Article.news_provider_key,
+            Article.title,
+            Article.deck,
+            Article.summary,
+            Article.content,
+            Article.embedding,
+            Article.published_at,
+        ).where(Article.published_at >= since)
+        if provider_keys is not None:
+            keys = list(provider_keys)
+            if not keys:
+                return []
+            stmt = stmt.where(Article.news_provider_key.in_(keys))
+        stmt = stmt.order_by(Article.published_at.asc(), Article.id.asc())
+        return [RecentDedupArticle(*row) for row in self.session.execute(stmt).tuples().all()]
+
+    def record_duplicates(self, duplicates: Sequence[ArticleDuplicate]) -> None:
+        """Persist suppressed duplicate URLs, ignoring URLs already recorded."""
+        rows_by_url: dict[str, dict[str, object]] = {}
+        for dup in duplicates:
+            if dup.url in rows_by_url:
+                continue
+            rows_by_url[dup.url] = {
+                "url": dup.url,
+                "canonical_article_id": dup.canonical_article_id,
+                "news_provider_key": dup.news_provider_key,
+                "reason": dup.reason,
+                "similarity": dup.similarity,
+            }
+        if not rows_by_url:
+            return
+        stmt = (
+            pg_insert(ArticleDuplicate)
+            .values(list(rows_by_url.values()))
+            .on_conflict_do_nothing(index_elements=["url"])
+        )
+        self.session.execute(stmt)
 
     def bulk_create(self, articles: list[Article]) -> None:
         """Bulk insert articles."""
@@ -260,6 +337,10 @@ class AssignedArticle(NamedTuple):
     summary: str | None
     published_at: datetime
     method: str
+    url: str = ""
+    news_provider_key: str = ""
+    deck: str | None = None
+    content: str | None = None
 
 
 class StoryMemberText(NamedTuple):
@@ -284,9 +365,14 @@ class StoryRepository:
                 Article.summary,
                 Article.published_at,
                 StoryArticle.method,
+                Article.url,
+                Article.news_provider_key,
+                Article.deck,
+                Article.content,
             )
             .join(StoryArticle, StoryArticle.article_id == Article.id)
             .where(Article.published_at > since)
+            .order_by(Article.published_at.asc(), Article.id.asc())
         )
         return [AssignedArticle(*row) for row in self.session.execute(stmt).tuples().all()]
 
@@ -295,18 +381,34 @@ class StoryRepository:
             select(Article)
             .where(Article.published_at > since)
             .where(~exists(select(StoryArticle.id).where(StoryArticle.article_id == Article.id)))
-            .order_by(Article.published_at.asc())
+            .where(
+                ~exists(
+                    select(ArticleDuplicate.id).where(ArticleDuplicate.url == Article.url)
+                )
+            )
+            .order_by(Article.published_at.asc(), Article.id.asc())
             .options(
                 load_only(
                     Article.id,
+                    Article.url,
+                    Article.news_provider_key,
                     Article.title,
+                    Article.deck,
                     Article.summary,
+                    Article.content,
                     Article.embedding,
                     Article.published_at,
                 )
             )
             .limit(limit)
         ).all()
+
+    def remove_memberships(self, article_ids: Sequence[int]) -> None:
+        """Delete story memberships for suppressed duplicate articles."""
+        ids = list(article_ids)
+        if not ids:
+            return
+        self.session.execute(delete(StoryArticle).where(StoryArticle.article_id.in_(ids)))
 
     def get_by_ids(self, story_ids: list[int]) -> dict[int, Story]:
         if not story_ids:

@@ -110,7 +110,8 @@ def _patch_cycle(monkeypatch, *, enabled: bool):
     structured.abatch = AsyncMock(return_value=[analysis])
     embeddings = Mock(aembed_documents=AsyncMock(return_value=[[0.1]]))
     uow = Mock()
-    uow.articles.get_by_urls.return_value = set()
+    uow.articles.get_known_urls.return_value = set()
+    uow.articles.get_recent_for_dedup.return_value = []
     clustering = AsyncMock()
     titles = AsyncMock()
 

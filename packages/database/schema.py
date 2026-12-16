@@ -115,6 +115,56 @@ class Article(Base):
         return f"<Article(id={self.id}, url={self.url}, title={self.title})>"
 
 
+DUPLICATE_REASONS = ("canonical_url", "title", "content", "embedding")
+
+
+class ArticleDuplicate(Base):
+    """A URL skipped or suppressed as a duplicate of a same-provider article.
+
+    Written by the scraper before inserting into ``article`` and by the
+    clusterer if an already-ingested duplicate is caught during assignment or
+    story merging. Remembering rejected URLs lets later scraper cycles skip
+    them in one indexed lookup instead of re-fetching and re-analyzing them
+    while they remain in the provider's RSS window.
+    """
+
+    __tablename__ = "article_duplicate"
+
+    id: Mapped[int] = mapped_column(primary_key=True, init=False)
+    url: Mapped[str] = mapped_column(String)
+    canonical_article_id: Mapped[int] = mapped_column(
+        ForeignKey("article.id", ondelete="CASCADE")
+    )
+    news_provider_key: Mapped[str] = mapped_column(
+        String, ForeignKey("news_provider.key")
+    )
+    reason: Mapped[str] = mapped_column(String)
+    similarity: Mapped[Optional[float]] = mapped_column(Float, default=None)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=text("now()"), init=False
+    )
+
+    __table_args__ = (
+        UniqueConstraint("url", name="uq_article_duplicate_url"),
+        CheckConstraint(
+            "reason IN ('canonical_url', 'title', 'content', 'embedding')",
+            name="ck_article_duplicate_reason",
+        ),
+        Index("ix_article_duplicate_canonical_article_id", "canonical_article_id"),
+        Index(
+            "ix_article_duplicate_news_provider_key_created_at",
+            "news_provider_key",
+            "created_at",
+        ),
+    )
+
+    def __repr__(self):
+        return (
+            f"<ArticleDuplicate(id={self.id}, url={self.url}, "
+            f"canonical_article_id={self.canonical_article_id}, reason={self.reason})>"
+        )
+
+
 class NewsProvider(Base):
     __tablename__ = "news_provider"
 
