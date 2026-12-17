@@ -13,7 +13,7 @@ representation; syndication discounting belongs to ranking.
 from __future__ import annotations
 
 from array import array
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from difflib import SequenceMatcher
@@ -148,13 +148,68 @@ class DuplicateMatch:
     similarity: float
 
 
+# Python's ``hash()`` is a signed pointer-sized int. Masking keeps the same
+# 64-bit value and lets it live in ``array('Q')`` instead of a boxed ``int``.
+_HASH_MASK = (1 << 64) - 1
+
+
+class _HashSet:
+    """Sorted unique hashes packed as uint64.
+
+    A ``frozenset`` of a few hundred Python ints is tens of kilobytes once the
+    boxed ints and the hash table are counted. The clusterer keeps one of these
+    for every article body in the clustering window, so the packed form is what
+    keeps that index under the container memory cap. Iteration still yields
+    plain ints. Comparison uses :func:`_overlap` and does not allocate.
+    """
+
+    __slots__ = ("values",)
+
+    def __init__(self, hashes: Iterable[int]) -> None:
+        self.values = array("Q", sorted(set(hashes)))
+
+    def __len__(self) -> int:
+        return len(self.values)
+
+    def __iter__(self):
+        return iter(self.values)
+
+    def __bool__(self) -> bool:
+        return bool(self.values)
+
+
+def _hash_text(text: str) -> int:
+    return hash(text) & _HASH_MASK
+
+
+def _overlap(left: _HashSet, right: _HashSet) -> int:
+    """Size of the intersection of two packed hash sets."""
+    a = left.values
+    b = right.values
+    i = j = shared = 0
+    la = len(a)
+    lb = len(b)
+    while i < la and j < lb:
+        av = a[i]
+        bv = b[j]
+        if av == bv:
+            shared += 1
+            i += 1
+            j += 1
+        elif av < bv:
+            i += 1
+        else:
+            j += 1
+    return shared
+
+
 @dataclass(frozen=True, slots=True)
 class Fingerprint:
     """Compact per-article representation kept in memory for deduplication.
 
-    Stores hashed word/shingle sets (``frozenset[int]``) and ``array('f')``
-    unit embeddings instead of raw text, 5-tuples of strings, or boxed Python
-    float tuples so thousands of articles fit in a few megabytes.
+    Stores packed uint64 hash sets and an ``array('f')`` unit embedding instead
+    of raw text, 5-tuples of strings, or boxed Python ints so thousands of
+    articles fit in a few megabytes.
     """
 
     article_id: int | None
@@ -163,13 +218,13 @@ class Fingerprint:
     canonical_url: str
     norm_title: str
     title_token_count: int
-    title_token_hashes: frozenset[int]
+    title_token_hashes: _HashSet
     body_token_count: int
-    body_token_hashes: frozenset[int]
-    body_shingles: frozenset[int]
+    body_token_hashes: _HashSet
+    body_shingles: _HashSet
     lead_token_count: int
-    lead_token_hashes: frozenset[int]
-    lead_shingles: frozenset[int]
+    lead_token_hashes: _HashSet
+    lead_shingles: _HashSet
     unit_embedding: array | None
 
 
@@ -244,10 +299,12 @@ def tokenize(text: str | None) -> tuple[str, ...]:
     return tuple(_TOKEN_RE.findall(_fold(stripped)))
 
 
-def _make_shingle_hashes(tokens: tuple[str, ...], size: int) -> frozenset[int]:
+def _make_shingle_hashes(tokens: tuple[str, ...], size: int) -> _HashSet:
     if len(tokens) < size:
-        return frozenset()
-    return frozenset(hash(tokens[i : i + size]) for i in range(len(tokens) - size + 1))
+        return _HashSet(())
+    return _HashSet(
+        hash(tokens[i : i + size]) & _HASH_MASK for i in range(len(tokens) - size + 1)
+    )
 
 
 def _normalize_embedding(embedding: Sequence[float] | None) -> array | None:
@@ -261,22 +318,23 @@ def _normalize_embedding(embedding: Sequence[float] | None) -> array | None:
     return array("f", (v * inv for v in vec))
 
 
-def _jaccard(a: frozenset[int], b: frozenset[int]) -> float:
+def _jaccard(a: _HashSet, b: _HashSet) -> float:
     if not a or not b:
         return 0.0
-    union = len(a | b)
+    shared = _overlap(a, b)
+    union = len(a) + len(b) - shared
     if union == 0:
         return 0.0
-    return len(a & b) / union
+    return shared / union
 
 
-def _shingle_containment(a: frozenset[int], b: frozenset[int]) -> float:
+def _shingle_containment(a: _HashSet, b: _HashSet) -> float:
     if not a or not b:
         return 0.0
     denom = min(len(a), len(b))
     if denom == 0:
         return 0.0
-    return len(a & b) / denom
+    return _overlap(a, b) / denom
 
 
 def _title_similarity(a: Fingerprint, b: Fingerprint) -> float:
@@ -309,12 +367,12 @@ def make_fingerprint(article: DedupArticle) -> Fingerprint:
         canonical_url=canonicalize_url(article.url),
         norm_title=norm_title,
         title_token_count=len(title_tokens),
-        title_token_hashes=frozenset(hash(t) for t in title_tokens),
+        title_token_hashes=_HashSet(_hash_text(t) for t in title_tokens),
         body_token_count=len(body_tokens),
-        body_token_hashes=frozenset(hash(t) for t in body_tokens),
+        body_token_hashes=_HashSet(_hash_text(t) for t in body_tokens),
         body_shingles=_make_shingle_hashes(body_tokens, CONTENT_SHINGLE_SIZE),
         lead_token_count=len(lead_tokens),
-        lead_token_hashes=frozenset(hash(t) for t in lead_tokens),
+        lead_token_hashes=_HashSet(_hash_text(t) for t in lead_tokens),
         lead_shingles=_make_shingle_hashes(lead_tokens, NEAR_TITLE_LEAD_SHINGLE_SIZE),
         unit_embedding=_normalize_embedding(article.embedding),
     )
@@ -357,7 +415,7 @@ def _compare_fingerprints(
         len(candidate.body_shingles) >= MIN_CONTENT_SHINGLES
         and len(existing.body_shingles) >= MIN_CONTENT_SHINGLES
     ):
-        shared = len(candidate.body_shingles & existing.body_shingles)
+        shared = _overlap(candidate.body_shingles, existing.body_shingles)
         max_len = max(len(candidate.body_shingles), len(existing.body_shingles))
         min_len = min(len(candidate.body_shingles), len(existing.body_shingles))
         symmetric = shared / max_len

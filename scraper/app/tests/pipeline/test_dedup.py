@@ -422,6 +422,45 @@ def test_fingerprint_uses_compact_storage_and_one_day_window():
     assert abs(fp.unit_embedding[0] - 0.6) < 1e-6
     assert abs(fp.unit_embedding[1] - 0.8) < 1e-6
     assert all(isinstance(h, int) for h in fp.body_shingles)
+    # Packed unsigned hashes, not a frozenset of boxed Python ints.
+    assert isinstance(fp.body_shingles.values, array)
+    assert fp.body_shingles.values.typecode == "Q"
+    assert isinstance(fp.body_token_hashes.values, array)
+
+
+def test_dedup_index_fingerprints_stay_compact():
+    """A few thousand articles have to fit well under the clusterer's 384 MiB cap.
+
+    ``frozenset[int]`` retains about 100 KB per article of this size (boxed
+    hashes plus hash-table slots). 200 articles then sit near 20 MB, and a
+    3-day window OOMs the container. Packed uint64 arrays stay around 10 KB.
+    """
+    import gc
+    import tracemalloc
+
+    article_count = 200
+    words = 400
+    tracemalloc.start()
+    gc.collect()
+    tracemalloc.clear_traces()
+    before = tracemalloc.get_traced_memory()[0]
+    index = DedupIndex()
+    for i in range(article_count):
+        index.add(
+            DedupArticle(
+                article_id=i,
+                url=f"https://example.test/{i}",
+                provider_key="p",
+                title=f"Naslov clanka stevilka {i} je dolg",
+                content=" ".join(f"p{i}w{w}" for w in range(words)),
+                embedding=[float(j % 7) for j in range(768)],
+                published_at=NOW,
+            )
+        )
+    gc.collect()
+    retained = tracemalloc.get_traced_memory()[0] - before
+    tracemalloc.stop()
+    assert retained < 6_000_000, retained
 
 
 def test_find_duplicate_across_checks_all_indexes():

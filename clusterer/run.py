@@ -29,31 +29,66 @@ def run() -> None:
         _assign_unassigned(uow)
 
 
-def _assign_unassigned(uow: UnitOfWork) -> None:
-    since = datetime.now(timezone.utc) - timedelta(days=WINDOW_DAYS)
-    unassigned = uow.stories.get_unassigned_since(since)
-    if not unassigned:
-        logger.info("No unassigned articles in the %d-day window", WINDOW_DAYS)
-        return
+def _dedup_article(
+    *,
+    article_id: int,
+    url: str,
+    provider_key: str,
+    title: str,
+    deck: str | None,
+    summary: str | None,
+    content: str | None,
+    embedding,
+    published_at: datetime,
+) -> DedupArticle:
+    return DedupArticle(
+        article_id=article_id,
+        url=url,
+        provider_key=provider_key,
+        title=title,
+        deck=deck,
+        summary=summary,
+        content=content,
+        embedding=embedding,
+        published_at=published_at,
+    )
 
-    assigned = uow.stories.get_assigned_since(since)
-    index = NeighborIndex()
-    dedup = DedupIndex()
-    story_fingerprints: dict[int, list[Fingerprint]] = {}
-    story_ids = list({row.story_id for row in assigned})
-    stories = uow.stories.get_by_ids(story_ids)
-    for row in assigned:
-        index.add(
-            row.article_id,
-            row.story_id,
-            row.embedding,
-            title=row.title,
-            summary=row.summary,
-            published_at=row.published_at,
-            is_seed=row.method == SEED,
+
+def _load_story_fingerprints(uow: UnitOfWork, story_id: int, since: datetime) -> list[Fingerprint]:
+    """Fingerprint one story's window members and drop the bodies."""
+    fingerprints: list[Fingerprint] = []
+    for article in uow.stories.iter_member_dedup(story_id, since):
+        fingerprints.append(
+            make_fingerprint(
+                _dedup_article(
+                    article_id=article.id,
+                    url=article.url,
+                    provider_key=article.news_provider_key,
+                    title=article.title,
+                    deck=article.deck,
+                    summary=article.summary,
+                    content=article.content,
+                    embedding=article.embedding,
+                    published_at=article.published_at,
+                )
+            )
         )
-        fp = dedup.add(
-            DedupArticle(
+    return fingerprints
+
+
+def _suppress_provider_duplicates(
+    uow: UnitOfWork, since: datetime, provider_key: str
+) -> list[ArticleDuplicate]:
+    """Find same-provider duplicates for one provider, then drop that index.
+
+    Assigned articles are indexed first, so an already-clustered article stays
+    canonical. Incoming articles are oldest-first, so the earlier unassigned
+    copy wins over a later one. Other providers are not in this index.
+    """
+    dedup = DedupIndex()
+    for row in uow.stories.iter_assigned_for_dedup(since, provider_key):
+        dedup.add(
+            _dedup_article(
                 article_id=row.article_id,
                 url=row.url,
                 provider_key=row.news_provider_key,
@@ -65,23 +100,10 @@ def _assign_unassigned(uow: UnitOfWork) -> None:
                 published_at=row.published_at,
             )
         )
-        story_fingerprints.setdefault(row.story_id, []).append(fp)
-    del assigned
-
-    for story_id, stored in uow.stories.latest_summaries(story_ids).items():
-        index.set_brief(
-            story_id, stored.title, [bullet.text for bullet in bullets_from_json(stored.bullets)]
-        )
-
-    changed: set[int] = set()
-    seeded = 0
-    cosine = 0
-    llm = 0
-    duplicates = 0
     suppressed: list[ArticleDuplicate] = []
-    for article in unassigned:
-        fp = make_fingerprint(
-            DedupArticle(
+    for article in uow.stories.iter_unassigned_for_dedup(since, provider_key):
+        fingerprint = make_fingerprint(
+            _dedup_article(
                 article_id=article.id,
                 url=article.url,
                 provider_key=article.news_provider_key,
@@ -93,7 +115,7 @@ def _assign_unassigned(uow: UnitOfWork) -> None:
                 published_at=article.published_at,
             )
         )
-        dup_match = dedup.find_duplicate(fp)
+        dup_match = dedup.find_duplicate(fingerprint)
         if dup_match is not None and dup_match.canonical_article_id is not None:
             logger.info(
                 "Skipping duplicate article %s (%s, sim=%.3f) [%s] -> canonical %s",
@@ -112,7 +134,55 @@ def _assign_unassigned(uow: UnitOfWork) -> None:
                     similarity=dup_match.similarity,
                 )
             )
-            duplicates += 1
+            continue
+        dedup.add_fingerprint(fingerprint)
+    del dedup
+    return suppressed
+
+
+def _assign_unassigned(uow: UnitOfWork) -> None:
+    since = datetime.now(timezone.utc) - timedelta(days=WINDOW_DAYS)
+    providers = uow.stories.unassigned_provider_keys(since)
+    if not providers:
+        logger.info("No unassigned articles in the %d-day window", WINDOW_DAYS)
+        return
+
+    index = NeighborIndex()
+    story_ids: set[int] = set()
+    for row in uow.stories.iter_assigned_for_clustering(since):
+        story_ids.add(row.story_id)
+        index.add(
+            row.article_id,
+            row.story_id,
+            row.embedding,
+            title=row.title,
+            summary=row.summary,
+            published_at=row.published_at,
+            is_seed=row.method == SEED,
+        )
+    stories = uow.stories.get_by_ids(list(story_ids))
+    for story_id, stored in uow.stories.latest_summaries(list(story_ids)).items():
+        index.set_brief(
+            story_id, stored.title, [bullet.text for bullet in bullets_from_json(stored.bullets)]
+        )
+
+    # Dedup one provider at a time. Same-provider comparison still covers the
+    # whole clustering window; only that provider's fingerprints and one page
+    # of bodies are resident, then the index is dropped.
+    suppressed: list[ArticleDuplicate] = []
+    for provider in providers:
+        suppressed.extend(_suppress_provider_duplicates(uow, since, provider))
+    if suppressed:
+        uow.articles.record_duplicates(suppressed)
+
+    changed: set[int] = set()
+    seeded = 0
+    cosine = 0
+    llm = 0
+    duplicates = len(suppressed)
+    suppressed_urls = {row.url for row in suppressed}
+    for article in uow.stories.iter_unassigned_for_clustering(since):
+        if article.url in suppressed_urls:
             continue
 
         assignment = decide(
@@ -159,13 +229,8 @@ def _assign_unassigned(uow: UnitOfWork) -> None:
             published_at=article.published_at,
             is_seed=assignment.story_id is None,
         )
-        dedup.add_fingerprint(fp)
-        story_fingerprints.setdefault(story.id, []).append(fp)
         changed.add(story.id)
         _refresh_summary(uow, story, index)
-
-    if suppressed:
-        uow.articles.record_duplicates(suppressed)
 
     logger.info(
         "Assigned %d articles (%d seeded, %d cosine, %d llm, %d duplicates skipped)",
@@ -175,7 +240,7 @@ def _assign_unassigned(uow: UnitOfWork) -> None:
         llm,
         duplicates,
     )
-    _merge_duplicates(uow, index, stories, changed, story_fingerprints)
+    _merge_duplicates(uow, index, stories, changed, since=since)
 
 
 def _deduplicate_merged_members(
@@ -237,6 +302,7 @@ def _merge_duplicates(
     stories: dict[int, Story],
     changed: set[int],
     story_fingerprints: dict[int, list[Fingerprint]] | None = None,
+    since: datetime | None = None,
 ) -> None:
     """Merge stories that cover the same event, e.g. after two seeds grew side by side.
 
@@ -256,12 +322,22 @@ def _merge_duplicates(
             continue
         if not same:
             continue
+        # Load bodies before merge() rewrites story_id, and only for this pair.
+        if story_fingerprints is not None:
+            pair_fingerprints = story_fingerprints
+        elif since is not None:
+            pair_fingerprints = {
+                pair.keep_story_id: _load_story_fingerprints(uow, pair.keep_story_id, since),
+                pair.drop_story_id: _load_story_fingerprints(uow, pair.drop_story_id, since),
+            }
+        else:
+            pair_fingerprints = None
         keep = stories[pair.keep_story_id]
         drop = stories[pair.drop_story_id]
         uow.stories.merge(drop, keep)
         index.move(drop.id, keep.id)
-        if story_fingerprints is not None:
-            _deduplicate_merged_members(uow, index, keep.id, drop.id, story_fingerprints)
+        if pair_fingerprints is not None:
+            _deduplicate_merged_members(uow, index, keep.id, drop.id, pair_fingerprints)
         merged.add(drop.id)
         logger.info(
             "Merged story %s into %s (centroid cosine %.3f)", drop.id, keep.id, pair.similarity
