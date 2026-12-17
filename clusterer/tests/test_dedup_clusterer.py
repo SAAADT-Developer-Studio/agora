@@ -7,8 +7,8 @@ os.environ.setdefault("DATABASE_URL", "postgresql://test.invalid/example")
 
 from clusterer import run as run_module
 from clusterer.assign import COSINE, SEED, NeighborIndex
-from database.dedup import REASON_CONTENT, REASON_TITLE, DedupArticle, make_fingerprint
-from database.repositories import AssignedArticle
+from database.dedup import DEDUP_WINDOW_DAYS, REASON_CONTENT, REASON_TITLE
+from database.repositories import AssignedArticle, AssignedDedupArticle
 from database.schema import Story
 
 NOW = datetime(2026, 12, 10, 12, 0, tzinfo=timezone.utc)
@@ -50,10 +50,20 @@ def test_assign_unassigned_skips_same_provider_duplicates_and_keeps_others(monke
             summary="Vlada je potrdila zakon.",
             published_at=NOW,
             method=SEED,
+        )
+    ]
+    dedup_rows = [
+        AssignedDedupArticle(
+            story_id=10,
+            id=1,
             url="https://24ur.com/orig",
             news_provider_key="24ur",
+            title="Vlada potrdila zakon o zdravstvu",
             deck=None,
+            summary="Vlada je potrdila zakon.",
             content=shared_body,
+            embedding=[1.0, 0.0],
+            published_at=NOW,
         )
     ]
     unassigned = [
@@ -98,6 +108,7 @@ def test_assign_unassigned_skips_same_provider_duplicates_and_keeps_others(monke
     uow = Mock()
     uow.stories.get_assigned_since.return_value = assigned
     uow.stories.get_unassigned_since.return_value = unassigned
+    uow.stories.iter_assigned_for_dedup.return_value = iter(dedup_rows)
     uow.stories.get_by_ids.return_value = {10: story}
     uow.stories.latest_summaries.return_value = {}
 
@@ -105,6 +116,16 @@ def test_assign_unassigned_skips_same_provider_duplicates_and_keeps_others(monke
     monkeypatch.setattr(run_module, "_merge_duplicates", Mock())
 
     run_module._assign_unassigned(uow)
+
+    # Only the dedup window is fingerprinted, for the providers in this batch.
+    [call] = uow.stories.iter_assigned_for_dedup.call_args_list
+    dedup_since = call.args[0]
+    window = datetime.now(timezone.utc) - dedup_since
+    assert timedelta(days=DEDUP_WINDOW_DAYS) - timedelta(minutes=1) < window
+    assert window < timedelta(days=DEDUP_WINDOW_DAYS) + timedelta(minutes=1)
+    assert call.kwargs == {"provider_keys": ["24ur", "rtv"]}
+    # The assignment query no longer carries article bodies.
+    assert "content" not in AssignedArticle._fields
 
     # Only article 3 (rtv) should be added as a StoryArticle membership.
     assert uow.stories.add_membership.call_count == 1
@@ -134,59 +155,38 @@ def test_merge_duplicates_removes_same_provider_duplicate_articles(monkeypatch) 
     index.add(article_id=3, story_id=20, embedding=[1.0, 0.0], title="Vlada sprejela proračun za leto (VIDEO)")
     index.add(article_id=4, story_id=20, embedding=[1.0, 0.0], title="Tretji medij o proračunu")
 
-    story_fingerprints = {
-        10: [
-            make_fingerprint(
-                DedupArticle(
-                    article_id=1,
-                    url="https://24ur.com/a",
-                    provider_key="24ur",
-                    title="Vlada sprejela proračun za leto",
-                    embedding=[1.0, 0.0],
-                )
-            ),
-            make_fingerprint(
-                DedupArticle(
-                    article_id=2,
-                    url="https://delo.si/a",
-                    provider_key="delo",
-                    title="Drugi medij o proračunu",
-                    embedding=[1.0, 0.0],
-                )
-            ),
-        ],
-        20: [
-            # Duplicate of article 1 from 24ur!
-            make_fingerprint(
-                DedupArticle(
-                    article_id=3,
-                    url="https://24ur.com/a-video",
-                    provider_key="24ur",
-                    title="Vlada sprejela proračun za leto (VIDEO)",
-                    embedding=[1.0, 0.0],
-                )
-            ),
-            # Distinct provider -> must survive merge!
-            make_fingerprint(
-                DedupArticle(
-                    article_id=4,
-                    url="https://siol.net/a",
-                    provider_key="siol",
-                    title="Tretji medij o proračunu",
-                    embedding=[1.0, 0.0],
-                )
-            ),
-        ],
-    }
+    def member(story_id: int, article_id: int, url: str, provider: str, title: str):
+        return AssignedDedupArticle(
+            story_id=story_id,
+            id=article_id,
+            url=url,
+            news_provider_key=provider,
+            title=title,
+            deck=None,
+            summary=None,
+            content=None,
+            embedding=[1.0, 0.0],
+            published_at=NOW,
+        )
+
+    members = [
+        member(10, 1, "https://24ur.com/a", "24ur", "Vlada sprejela proračun za leto"),
+        member(10, 2, "https://delo.si/a", "delo", "Drugi medij o proračunu"),
+        # Duplicate of article 1 from 24ur!
+        member(20, 3, "https://24ur.com/a-video", "24ur", "Vlada sprejela proračun za leto (VIDEO)"),
+        # Distinct provider -> must survive merge!
+        member(20, 4, "https://siol.net/a", "siol", "Tretji medij o proračunu"),
+    ]
 
     uow = Mock()
+    uow.stories.iter_assigned_for_dedup.return_value = iter(members)
     monkeypatch.setattr(run_module, "same_story", lambda *_: True)
     monkeypatch.setattr(run_module, "_refresh_summary", Mock())
 
-    run_module._merge_duplicates(
-        uow, index, {10: keep, 20: drop}, changed={20}, story_fingerprints=story_fingerprints
-    )
+    run_module._merge_duplicates(uow, index, {10: keep, 20: drop}, changed={20})
 
+    # Members are loaded only for the two merging stories, before the merge.
+    assert uow.stories.iter_assigned_for_dedup.call_args.kwargs == {"story_ids": [10, 20]}
     uow.stories.merge.assert_called_once_with(drop, keep)
     uow.stories.remove_memberships.assert_called_once_with([3])
     uow.articles.record_duplicates.assert_called_once()
@@ -205,4 +205,5 @@ def test_assign_unassigned_returns_early_without_loading_assigned_when_idle() ->
     run_module._assign_unassigned(uow)
 
     uow.stories.get_assigned_since.assert_not_called()
+    uow.stories.iter_assigned_for_dedup.assert_not_called()
     uow.stories.get_by_ids.assert_not_called()

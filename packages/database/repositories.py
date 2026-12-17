@@ -21,7 +21,7 @@ from .schema import (
     StorySummary,
 )
 from datetime import datetime
-from typing import NamedTuple, Sequence
+from typing import Iterator, NamedTuple, Sequence
 
 
 class RecentDedupArticle(NamedTuple):
@@ -337,10 +337,19 @@ class AssignedArticle(NamedTuple):
     summary: str | None
     published_at: datetime
     method: str
-    url: str = ""
-    news_provider_key: str = ""
-    deck: str | None = None
-    content: str | None = None
+
+
+class AssignedDedupArticle(NamedTuple):
+    story_id: int
+    id: int
+    url: str
+    news_provider_key: str
+    title: str
+    deck: str | None
+    summary: str | None
+    content: str | None
+    embedding: list[float]
+    published_at: datetime
 
 
 class StoryMemberText(NamedTuple):
@@ -365,16 +374,55 @@ class StoryRepository:
                 Article.summary,
                 Article.published_at,
                 StoryArticle.method,
-                Article.url,
-                Article.news_provider_key,
-                Article.deck,
-                Article.content,
             )
             .join(StoryArticle, StoryArticle.article_id == Article.id)
             .where(Article.published_at > since)
             .order_by(Article.published_at.asc(), Article.id.asc())
         )
         return [AssignedArticle(*row) for row in self.session.execute(stmt).tuples().all()]
+
+    def iter_assigned_for_dedup(
+        self,
+        since: datetime,
+        *,
+        provider_keys: Sequence[str] | None = None,
+        story_ids: Sequence[int] | None = None,
+    ) -> Iterator[AssignedDedupArticle]:
+        """Stream story members with the text deduplication needs.
+
+        Rows carry full article bodies, so they are fetched in batches for the
+        caller to fingerprint and drop, never held as one list.
+        """
+        stmt = (
+            select(
+                StoryArticle.story_id,
+                Article.id,
+                Article.url,
+                Article.news_provider_key,
+                Article.title,
+                Article.deck,
+                Article.summary,
+                Article.content,
+                Article.embedding,
+                Article.published_at,
+            )
+            .join(StoryArticle, StoryArticle.article_id == Article.id)
+            .where(Article.published_at > since)
+        )
+        if provider_keys is not None:
+            keys = list(provider_keys)
+            if not keys:
+                return
+            stmt = stmt.where(Article.news_provider_key.in_(keys))
+        if story_ids is not None:
+            ids = list(story_ids)
+            if not ids:
+                return
+            stmt = stmt.where(StoryArticle.story_id.in_(ids))
+        stmt = stmt.order_by(Article.published_at.asc(), Article.id.asc())
+        rows = self.session.execute(stmt, execution_options={"yield_per": 200})
+        for row in rows.tuples():
+            yield AssignedDedupArticle(*row)
 
     def get_unassigned_since(self, since: datetime, limit: int = 3000) -> Sequence[Article]:
         return self.session.scalars(
