@@ -51,6 +51,12 @@ CONTENT_CONTAINMENT_THRESHOLD = 0.85
 CONTENT_STANDALONE_SYMMETRIC_SHARED = 80
 CONTENT_STANDALONE_CONTAINMENT_SHARED = 100
 CONTENT_CORROBORATED_TITLE_THRESHOLD = 0.45
+# Long scraped page/paywall chrome (e.g. Bloomberg Adria, Finance.si) can exceed
+# 80-100 shared 5-grams across unrelated articles; reject standalone content
+# matches when RSS leads/summaries or embeddings contradict them.
+CONTENT_CONTRADICTION_LEAD_MIN_TOKENS = 10
+CONTENT_CONTRADICTION_LEAD_JACCARD = 0.15
+CONTENT_CONTRADICTION_EMBEDDING_COSINE = 0.70
 
 # Title and lead/summary thresholds.
 MIN_SPECIFIC_TITLE_TOKENS = 4
@@ -395,6 +401,13 @@ def _compare_fingerprints(
         )
 
     title_sim = _title_similarity(probe, existing)
+    cos = _cosine(candidate.unit_embedding, existing.unit_embedding)
+    both_specific_titles = (
+        candidate.title_token_count >= MIN_SPECIFIC_TITLE_TOKENS
+        and len(candidate.norm_title) >= MIN_SPECIFIC_TITLE_CHARS
+        and existing.title_token_count >= MIN_SPECIFIC_TITLE_TOKENS
+        and len(existing.norm_title) >= MIN_SPECIFIC_TITLE_CHARS
+    )
 
     # 2. Body 5-gram shingle match (literal repost, light edit, or "dopolnjeno" expansion).
     if (
@@ -415,20 +428,28 @@ def _compare_fingerprints(
             or title_sim >= CONTENT_CORROBORATED_TITLE_THRESHOLD
         )
         if symmetric_hit or containment_hit:
-            return DuplicateMatch(
-                canonical_article_id=existing.article_id,
-                canonical_url=existing.url,
-                reason=REASON_CONTENT,
-                similarity=max(symmetric, containment),
+            lead_contradicts = (
+                title_sim < CONTENT_CORROBORATED_TITLE_THRESHOLD
+                and candidate.lead_token_count >= CONTENT_CONTRADICTION_LEAD_MIN_TOKENS
+                and existing.lead_token_count >= CONTENT_CONTRADICTION_LEAD_MIN_TOKENS
+                and _jaccard(probe.lead_token_hashes, existing.lead_token_hashes)
+                < CONTENT_CONTRADICTION_LEAD_JACCARD
             )
+            embedding_contradicts = (
+                both_specific_titles
+                and title_sim < CONTENT_CORROBORATED_TITLE_THRESHOLD
+                and cos is not None
+                and cos < CONTENT_CONTRADICTION_EMBEDDING_COSINE
+            )
+            if not lead_contradicts and not embedding_contradicts:
+                return DuplicateMatch(
+                    canonical_article_id=existing.article_id,
+                    canonical_url=existing.url,
+                    reason=REASON_CONTENT,
+                    similarity=max(symmetric, containment),
+                )
 
     # 3. Specific normalized title match (exact or near-identical with text corroboration).
-    both_specific_titles = (
-        candidate.title_token_count >= MIN_SPECIFIC_TITLE_TOKENS
-        and len(candidate.norm_title) >= MIN_SPECIFIC_TITLE_CHARS
-        and existing.title_token_count >= MIN_SPECIFIC_TITLE_TOKENS
-        and len(existing.norm_title) >= MIN_SPECIFIC_TITLE_CHARS
-    )
     if both_specific_titles:
         if candidate.norm_title == existing.norm_title:
             if (
@@ -494,7 +515,6 @@ def _compare_fingerprints(
                 )
 
     # 4. Semantic near-duplicate via embedding cosine (same provider, within window).
-    cos = _cosine(candidate.unit_embedding, existing.unit_embedding)
     if cos is not None and cos >= EMBEDDING_CORROBORATED_THRESHOLD:
         body_jaccard = _jaccard(probe.body_token_hashes, existing.body_token_hashes)
         body_contain = _shingle_containment(probe.body_shingles, existing.body_shingles)
