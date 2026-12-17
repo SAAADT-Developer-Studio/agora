@@ -152,9 +152,13 @@ class DuplicateMatch:
 class Fingerprint:
     """Compact per-article representation kept in memory for deduplication.
 
-    Stores hashed word/shingle sets (``frozenset[int]``) and ``array('f')``
-    unit embeddings instead of raw text, 5-tuples of strings, or boxed Python
-    float tuples so thousands of articles fit in a few megabytes.
+    Hashed word/shingle sets are stored as ``array('q')`` of unique 64-bit
+    hashes (8 bytes each) rather than ``frozenset[int]`` (about 50 bytes per
+    member), and embeddings as unit ``array('f')``. A 700-word article costs
+    about 18 KB instead of about 130 KB, so a day of articles fits in a few
+    tens of megabytes under the containers' memory caps. Set operations need
+    a hashed set on one side only: :class:`_Probe` builds those once for the
+    article being checked.
     """
 
     article_id: int | None
@@ -163,13 +167,13 @@ class Fingerprint:
     canonical_url: str
     norm_title: str
     title_token_count: int
-    title_token_hashes: frozenset[int]
+    title_token_hashes: array
     body_token_count: int
-    body_token_hashes: frozenset[int]
-    body_shingles: frozenset[int]
+    body_token_hashes: array
+    body_shingles: array
     lead_token_count: int
-    lead_token_hashes: frozenset[int]
-    lead_shingles: frozenset[int]
+    lead_token_hashes: array
+    lead_shingles: array
     unit_embedding: array | None
 
 
@@ -244,10 +248,15 @@ def tokenize(text: str | None) -> tuple[str, ...]:
     return tuple(_TOKEN_RE.findall(_fold(stripped)))
 
 
-def _make_shingle_hashes(tokens: tuple[str, ...], size: int) -> frozenset[int]:
+def _hash_array(items) -> array:
+    """Unique 64-bit hashes of ``items`` as a compact ``array('q')``."""
+    return array("q", {hash(item) for item in items})
+
+
+def _make_shingle_hashes(tokens: tuple[str, ...], size: int) -> array:
     if len(tokens) < size:
-        return frozenset()
-    return frozenset(hash(tokens[i : i + size]) for i in range(len(tokens) - size + 1))
+        return array("q")
+    return _hash_array(tokens[i : i + size] for i in range(len(tokens) - size + 1))
 
 
 def _normalize_embedding(embedding: Sequence[float] | None) -> array | None:
@@ -261,30 +270,64 @@ def _normalize_embedding(embedding: Sequence[float] | None) -> array | None:
     return array("f", (v * inv for v in vec))
 
 
-def _jaccard(a: frozenset[int], b: frozenset[int]) -> float:
+class _Probe:
+    """An article being checked: its fingerprint plus hashed sets for fast lookups.
+
+    Built once per lookup and compared against many stored fingerprints, whose
+    hashes stay in compact arrays. Members of an ``array`` are unique, so
+    ``len`` is the set size on both sides.
+    """
+
+    __slots__ = (
+        "fp",
+        "title_token_hashes",
+        "body_token_hashes",
+        "body_shingles",
+        "lead_token_hashes",
+        "lead_shingles",
+    )
+
+    def __init__(self, fp: Fingerprint) -> None:
+        self.fp = fp
+        self.title_token_hashes = frozenset(fp.title_token_hashes)
+        self.body_token_hashes = frozenset(fp.body_token_hashes)
+        self.body_shingles = frozenset(fp.body_shingles)
+        self.lead_token_hashes = frozenset(fp.lead_token_hashes)
+        self.lead_shingles = frozenset(fp.lead_shingles)
+
+
+def _overlap(a: frozenset[int], b: array) -> int:
+    if not a or not b:
+        return 0
+    return sum(map(a.__contains__, b))
+
+
+def _jaccard(a: frozenset[int], b: array) -> float:
     if not a or not b:
         return 0.0
-    union = len(a | b)
+    shared = _overlap(a, b)
+    union = len(a) + len(b) - shared
     if union == 0:
         return 0.0
-    return len(a & b) / union
+    return shared / union
 
 
-def _shingle_containment(a: frozenset[int], b: frozenset[int]) -> float:
+def _shingle_containment(a: frozenset[int], b: array) -> float:
     if not a or not b:
         return 0.0
     denom = min(len(a), len(b))
     if denom == 0:
         return 0.0
-    return len(a & b) / denom
+    return _overlap(a, b) / denom
 
 
-def _title_similarity(a: Fingerprint, b: Fingerprint) -> float:
+def _title_similarity(probe: _Probe, b: Fingerprint) -> float:
+    a = probe.fp
     if not a.norm_title or not b.norm_title:
         return 0.0
     if a.norm_title == b.norm_title:
         return 1.0
-    tok = _jaccard(a.title_token_hashes, b.title_token_hashes)
+    tok = _jaccard(probe.title_token_hashes, b.title_token_hashes)
     seq = SequenceMatcher(None, a.norm_title, b.norm_title).ratio()
     return max(tok, seq)
 
@@ -309,12 +352,12 @@ def make_fingerprint(article: DedupArticle) -> Fingerprint:
         canonical_url=canonicalize_url(article.url),
         norm_title=norm_title,
         title_token_count=len(title_tokens),
-        title_token_hashes=frozenset(hash(t) for t in title_tokens),
+        title_token_hashes=_hash_array(title_tokens),
         body_token_count=len(body_tokens),
-        body_token_hashes=frozenset(hash(t) for t in body_tokens),
+        body_token_hashes=_hash_array(body_tokens),
         body_shingles=_make_shingle_hashes(body_tokens, CONTENT_SHINGLE_SIZE),
         lead_token_count=len(lead_tokens),
-        lead_token_hashes=frozenset(hash(t) for t in lead_tokens),
+        lead_token_hashes=_hash_array(lead_tokens),
         lead_shingles=_make_shingle_hashes(lead_tokens, NEAR_TITLE_LEAD_SHINGLE_SIZE),
         unit_embedding=_normalize_embedding(article.embedding),
     )
@@ -336,8 +379,9 @@ def _pick_stronger(
 
 
 def _compare_fingerprints(
-    candidate: Fingerprint, existing: Fingerprint
+    probe: _Probe, existing: Fingerprint
 ) -> DuplicateMatch | None:
+    candidate = probe.fp
     if candidate.provider_key != existing.provider_key:
         return None
 
@@ -350,14 +394,14 @@ def _compare_fingerprints(
             similarity=1.0,
         )
 
-    title_sim = _title_similarity(candidate, existing)
+    title_sim = _title_similarity(probe, existing)
 
     # 2. Body 5-gram shingle match (literal repost, light edit, or "dopolnjeno" expansion).
     if (
         len(candidate.body_shingles) >= MIN_CONTENT_SHINGLES
         and len(existing.body_shingles) >= MIN_CONTENT_SHINGLES
     ):
-        shared = len(candidate.body_shingles & existing.body_shingles)
+        shared = _overlap(probe.body_shingles, existing.body_shingles)
         max_len = max(len(candidate.body_shingles), len(existing.body_shingles))
         min_len = min(len(candidate.body_shingles), len(existing.body_shingles))
         symmetric = shared / max_len
@@ -391,9 +435,9 @@ def _compare_fingerprints(
                 candidate.body_token_count >= TITLE_DISJOINT_BODY_TOKENS
                 and existing.body_token_count >= TITLE_DISJOINT_BODY_TOKENS
             ):
-                body_jaccard = _jaccard(candidate.body_token_hashes, existing.body_token_hashes)
+                body_jaccard = _jaccard(probe.body_token_hashes, existing.body_token_hashes)
                 body_contain = _shingle_containment(
-                    candidate.body_shingles, existing.body_shingles
+                    probe.body_shingles, existing.body_shingles
                 )
                 if (
                     body_jaccard >= TITLE_DISJOINT_BODY_JACCARD
@@ -409,7 +453,7 @@ def _compare_fingerprints(
                 candidate.lead_token_count >= TITLE_DISJOINT_LEAD_TOKENS
                 and existing.lead_token_count >= TITLE_DISJOINT_LEAD_TOKENS
             ):
-                lead_jaccard = _jaccard(candidate.lead_token_hashes, existing.lead_token_hashes)
+                lead_jaccard = _jaccard(probe.lead_token_hashes, existing.lead_token_hashes)
                 if lead_jaccard >= TITLE_DISJOINT_LEAD_JACCARD:
                     return DuplicateMatch(
                         canonical_article_id=existing.article_id,
@@ -429,16 +473,16 @@ def _compare_fingerprints(
                 candidate.lead_token_count >= NEAR_TITLE_LEAD_MIN_TOKENS
                 and existing.lead_token_count >= NEAR_TITLE_LEAD_MIN_TOKENS
                 and (
-                    _jaccard(candidate.lead_token_hashes, existing.lead_token_hashes)
+                    _jaccard(probe.lead_token_hashes, existing.lead_token_hashes)
                     >= NEAR_TITLE_LEAD_JACCARD
-                    or _shingle_containment(candidate.lead_shingles, existing.lead_shingles)
+                    or _shingle_containment(probe.lead_shingles, existing.lead_shingles)
                     >= NEAR_TITLE_LEAD_SHINGLE_CONTAINMENT
                 )
             )
             body_match = (
                 candidate.body_token_count >= NEAR_TITLE_BODY_MIN_TOKENS
                 and existing.body_token_count >= NEAR_TITLE_BODY_MIN_TOKENS
-                and _jaccard(candidate.body_token_hashes, existing.body_token_hashes)
+                and _jaccard(probe.body_token_hashes, existing.body_token_hashes)
                 >= NEAR_TITLE_BODY_JACCARD
             )
             if lead_match or body_match:
@@ -452,8 +496,8 @@ def _compare_fingerprints(
     # 4. Semantic near-duplicate via embedding cosine (same provider, within window).
     cos = _cosine(candidate.unit_embedding, existing.unit_embedding)
     if cos is not None and cos >= EMBEDDING_CORROBORATED_THRESHOLD:
-        body_jaccard = _jaccard(candidate.body_token_hashes, existing.body_token_hashes)
-        body_contain = _shingle_containment(candidate.body_shingles, existing.body_shingles)
+        body_jaccard = _jaccard(probe.body_token_hashes, existing.body_token_hashes)
+        body_contain = _shingle_containment(probe.body_shingles, existing.body_shingles)
         # Two long, differently written articles from the same provider are distinct
         # reports even when short summaries embed closely.
         body_contradicts = (
@@ -471,7 +515,7 @@ def _compare_fingerprints(
                     reason=REASON_EMBEDDING,
                     similarity=cos,
                 )
-            lead_jaccard = _jaccard(candidate.lead_token_hashes, existing.lead_token_hashes)
+            lead_jaccard = _jaccard(probe.lead_token_hashes, existing.lead_token_hashes)
             if (
                 title_sim >= EMBEDDING_CORROBORATED_TITLE_THRESHOLD
                 or lead_jaccard >= EMBEDDING_CORROBORATED_LEAD_JACCARD
@@ -491,7 +535,9 @@ def compare_articles(
     candidate: DedupArticle, existing: DedupArticle
 ) -> DuplicateMatch | None:
     """Compare one incoming article against one existing article."""
-    return _compare_fingerprints(make_fingerprint(candidate), make_fingerprint(existing))
+    return _compare_fingerprints(
+        _Probe(make_fingerprint(candidate)), make_fingerprint(existing)
+    )
 
 
 class DedupIndex:
@@ -545,9 +591,13 @@ class DedupIndex:
                     similarity=1.0,
                 )
 
+        existing_fps = self._by_provider.get(fp.provider_key)
+        if not existing_fps:
+            return None
+        probe = _Probe(fp)
         best: DuplicateMatch | None = None
-        for existing in self._by_provider.get(fp.provider_key, ()):
-            best = _pick_stronger(best, _compare_fingerprints(fp, existing))
+        for existing in existing_fps:
+            best = _pick_stronger(best, _compare_fingerprints(probe, existing))
         return best
 
 

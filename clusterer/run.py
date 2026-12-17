@@ -1,7 +1,14 @@
 from datetime import datetime, timedelta, timezone
 import logging
 
-from database.dedup import DedupArticle, DedupIndex, Fingerprint, make_fingerprint
+from database.dedup import (
+    DEDUP_WINDOW_DAYS,
+    DedupArticle,
+    DedupIndex,
+    Fingerprint,
+    make_fingerprint,
+)
+from database.repositories import AssignedDedupArticle
 from database.schema import ArticleDuplicate, Story, StoryArticle, StorySummary
 from database.unit_of_work import UnitOfWork, database_session
 
@@ -38,8 +45,6 @@ def _assign_unassigned(uow: UnitOfWork) -> None:
 
     assigned = uow.stories.get_assigned_since(since)
     index = NeighborIndex()
-    dedup = DedupIndex()
-    story_fingerprints: dict[int, list[Fingerprint]] = {}
     story_ids = list({row.story_id for row in assigned})
     stories = uow.stories.get_by_ids(story_ids)
     for row in assigned:
@@ -52,21 +57,16 @@ def _assign_unassigned(uow: UnitOfWork) -> None:
             published_at=row.published_at,
             is_seed=row.method == SEED,
         )
-        fp = dedup.add(
-            DedupArticle(
-                article_id=row.article_id,
-                url=row.url,
-                provider_key=row.news_provider_key,
-                title=row.title,
-                deck=row.deck,
-                summary=row.summary,
-                content=row.content,
-                embedding=row.embedding,
-                published_at=row.published_at,
-            )
-        )
-        story_fingerprints.setdefault(row.story_id, []).append(fp)
     del assigned
+
+    # Same-provider reposts happen within hours, so only the dedup window of
+    # members from providers in this batch is fingerprinted, not the whole
+    # assignment window: fingerprinting every member OOM-killed the container.
+    dedup = DedupIndex()
+    dedup_since = datetime.now(timezone.utc) - timedelta(days=DEDUP_WINDOW_DAYS)
+    providers = sorted({article.news_provider_key for article in unassigned})
+    for row in uow.stories.iter_assigned_for_dedup(dedup_since, provider_keys=providers):
+        dedup.add(_dedup_article(row))
 
     for story_id, stored in uow.stories.latest_summaries(story_ids).items():
         index.set_brief(
@@ -160,7 +160,6 @@ def _assign_unassigned(uow: UnitOfWork) -> None:
             is_seed=assignment.story_id is None,
         )
         dedup.add_fingerprint(fp)
-        story_fingerprints.setdefault(story.id, []).append(fp)
         changed.add(story.id)
         _refresh_summary(uow, story, index)
 
@@ -175,7 +174,37 @@ def _assign_unassigned(uow: UnitOfWork) -> None:
         llm,
         duplicates,
     )
-    _merge_duplicates(uow, index, stories, changed, story_fingerprints)
+    _merge_duplicates(uow, index, stories, changed)
+
+
+def _dedup_article(row: AssignedDedupArticle) -> DedupArticle:
+    return DedupArticle(
+        article_id=row.id,
+        url=row.url,
+        provider_key=row.news_provider_key,
+        title=row.title,
+        deck=row.deck,
+        summary=row.summary,
+        content=row.content,
+        embedding=row.embedding,
+        published_at=row.published_at,
+    )
+
+
+def _member_fingerprints(
+    uow: UnitOfWork, keep_story_id: int, drop_story_id: int
+) -> tuple[list[Fingerprint], list[Fingerprint]]:
+    """Fingerprint the members of two stories about to merge, within the assignment window."""
+    uow.session.flush()
+    since = datetime.now(timezone.utc) - timedelta(days=WINDOW_DAYS)
+    keep_fps: list[Fingerprint] = []
+    drop_fps: list[Fingerprint] = []
+    for row in uow.stories.iter_assigned_for_dedup(
+        since, story_ids=[keep_story_id, drop_story_id]
+    ):
+        fp = make_fingerprint(_dedup_article(row))
+        (keep_fps if row.story_id == keep_story_id else drop_fps).append(fp)
+    return keep_fps, drop_fps
 
 
 def _deduplicate_merged_members(
@@ -183,11 +212,10 @@ def _deduplicate_merged_members(
     index: NeighborIndex,
     keep_story_id: int,
     drop_story_id: int,
-    story_fingerprints: dict[int, list[Fingerprint]],
+    keep_fps: list[Fingerprint],
+    drop_fps: list[Fingerprint],
 ) -> None:
     """Remove any moved ``drop`` articles that duplicate a same-provider article in ``keep``."""
-    keep_fps = story_fingerprints.setdefault(keep_story_id, [])
-    drop_fps = story_fingerprints.pop(drop_story_id, [])
     if not drop_fps:
         return
     keep_index = DedupIndex()
@@ -223,7 +251,6 @@ def _deduplicate_merged_members(
             )
             continue
         keep_index.add_fingerprint(moved)
-        keep_fps.append(moved)
 
     if duplicate_ids:
         uow.stories.remove_memberships(duplicate_ids)
@@ -236,7 +263,6 @@ def _merge_duplicates(
     index: NeighborIndex,
     stories: dict[int, Story],
     changed: set[int],
-    story_fingerprints: dict[int, list[Fingerprint]] | None = None,
 ) -> None:
     """Merge stories that cover the same event, e.g. after two seeds grew side by side.
 
@@ -258,10 +284,12 @@ def _merge_duplicates(
             continue
         keep = stories[pair.keep_story_id]
         drop = stories[pair.drop_story_id]
+        # Fingerprint before the merge, while membership still tells the two apart.
+        keep_fps, drop_fps = _member_fingerprints(uow, keep.id, drop.id)
         uow.stories.merge(drop, keep)
         index.move(drop.id, keep.id)
-        if story_fingerprints is not None:
-            _deduplicate_merged_members(uow, index, keep.id, drop.id, story_fingerprints)
+        _deduplicate_merged_members(uow, index, keep.id, drop.id, keep_fps, drop_fps)
+        del keep_fps, drop_fps
         merged.add(drop.id)
         logger.info(
             "Merged story %s into %s (centroid cosine %.3f)", drop.id, keep.id, pair.similarity

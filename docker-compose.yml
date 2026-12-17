@@ -50,6 +50,8 @@ services:
       DATABASE_URL: ${DATABASE_URL}
       OPENROUTER_API_KEY: ${OPENROUTER_API_KEY}
       OPENROUTER_FALLBACK_API_KEY: ${OPENROUTER_FALLBACK_API_KEY}
+      # Same as the scraper: let freed memory go back to the OS between runs.
+      MALLOC_ARENA_MAX: "2"
 
   alloy:
     image: grafana/alloy:latest

@@ -502,3 +502,38 @@ def test_deduplicate_stories_pages_in_batches(monkeypatch):
     ]
     assert uow.stories.remove_memberships.call_count == 2
     assert uow.articles.record_duplicates.call_count == 2
+
+
+def test_fingerprint_of_long_article_stays_compact() -> None:
+    """Fingerprints are held for a day of articles under a tight memory cap.
+
+    Hash sets as ``frozenset[int]`` cost ~130 KB for a 700-word article and
+    OOM-killed the clusterer; compact arrays keep it near 20 KB.
+    """
+    import random
+    import tracemalloc
+
+    from database.dedup import DedupArticle, make_fingerprint
+
+    rng = random.Random(1)
+    vocab = [f"beseda{i}" for i in range(20000)]
+    articles = [
+        DedupArticle(
+            article_id=i,
+            url=f"https://example.si/{i}",
+            provider_key="24ur",
+            title=" ".join(rng.choices(vocab, k=10)),
+            summary=" ".join(rng.choices(vocab, k=40)),
+            content=" ".join(rng.choices(vocab, k=700)),
+            embedding=[rng.random() for _ in range(1536)],
+        )
+        for i in range(50)
+    ]
+    tracemalloc.start()
+    try:
+        fingerprints = [make_fingerprint(article) for article in articles]
+        per_article, _ = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert len(fingerprints) == 50
+    assert per_article / 50 < 32 * 1024
