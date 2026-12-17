@@ -192,6 +192,46 @@ def test_shared_short_paywall_boilerplate_does_not_false_positive():
     assert compare_articles(unrelated, existing) is None
 
 
+def test_shared_long_paywall_chrome_does_not_false_positive_when_leads_or_embeddings_differ():
+    long_chrome = _body("narocnina", 180)
+    existing = DedupArticle(
+        article_id=13,
+        url="https://si.bloombergadria.com/ekonomija/119200/brnik/news",
+        provider_key="bloombergadria",
+        title="Na brniškem letališču prenovili glavno ploščad",
+        deck="Prenova bo zagotovila večjo varnost, zanesljivost in učinkovitost letalskega prometa na Brniku.",
+        content=long_chrome,
+    )
+    unrelated_with_deck = DedupArticle(
+        article_id=None,
+        url="https://si.bloombergadria.com/ekonomija/119231/tiktok/news",
+        provider_key="bloombergadria",
+        title="EU naložila TikToku rekordno globo v višini 1,9 milijarde evrov",
+        deck="Evropska komisija je izrekla kazen zaradi kršitev pravil o zaščiti mladoletnih uporabnikov na spletu.",
+        content=long_chrome,
+    )
+    assert compare_articles(unrelated_with_deck, existing) is None
+
+    # Even without RSS decks, a low embedding cosine rejects a standalone chrome match.
+    existing_emb = DedupArticle(
+        article_id=14,
+        url="https://www.finance.si/a/1",
+        provider_key="finance",
+        title="Vlagate v ameriške delnice? Ne spreglejte obrazca",
+        content=long_chrome,
+        embedding=[1.0, 0.0],
+    )
+    unrelated_emb = DedupArticle(
+        article_id=None,
+        url="https://www.finance.si/a/2",
+        provider_key="finance",
+        title="Pregled ameriških trgov: Nvidia popeljala Wall Street navzgor",
+        content=long_chrome,
+        embedding=_unit_at(0.35),
+    )
+    assert compare_articles(unrelated_emb, existing_emb) is None
+
+
 def test_generic_short_title_and_recurring_column_do_not_false_positive():
     # Short generic title "Vreme" with different body.
     vreme_1 = DedupArticle(
