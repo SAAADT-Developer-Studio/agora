@@ -96,8 +96,15 @@ def test_assign_unassigned_skips_same_provider_duplicates_and_keeps_others(monke
     ]
 
     uow = Mock()
-    uow.stories.get_assigned_since.return_value = assigned
-    uow.stories.get_unassigned_since.return_value = unassigned
+    uow.stories.unassigned_provider_keys.return_value = ["24ur", "rtv"]
+    uow.stories.iter_assigned_for_clustering.return_value = assigned
+    uow.stories.iter_assigned_for_dedup.side_effect = lambda _since, provider: [
+        row for row in assigned if row.news_provider_key == provider
+    ]
+    uow.stories.iter_unassigned_for_dedup.side_effect = lambda _since, provider: [
+        row for row in unassigned if row.news_provider_key == provider
+    ]
+    uow.stories.iter_unassigned_for_clustering.return_value = unassigned
     uow.stories.get_by_ids.return_value = {10: story}
     uow.stories.latest_summaries.return_value = {}
 
@@ -200,9 +207,168 @@ def test_merge_duplicates_removes_same_provider_duplicate_articles(monkeypatch) 
 
 def test_assign_unassigned_returns_early_without_loading_assigned_when_idle() -> None:
     uow = Mock()
-    uow.stories.get_unassigned_since.return_value = []
+    uow.stories.unassigned_provider_keys.return_value = []
 
     run_module._assign_unassigned(uow)
 
-    uow.stories.get_assigned_since.assert_not_called()
+    uow.stories.iter_assigned_for_clustering.assert_not_called()
+    uow.stories.iter_assigned_for_dedup.assert_not_called()
     uow.stories.get_by_ids.assert_not_called()
+
+
+def test_merge_without_cached_fingerprints_loads_only_the_pair(monkeypatch) -> None:
+    keep = Story(title="Keep story", last_article_published_at=NOW)
+    keep.id = 10
+    drop = Story(title="Drop story", last_article_published_at=NOW + timedelta(minutes=10))
+    drop.id = 20
+    since = NOW - timedelta(days=3)
+
+    index = NeighborIndex()
+    index.add(article_id=1, story_id=10, embedding=[1.0, 0.0], title="Vlada sprejela proračun za leto")
+    index.add(article_id=2, story_id=10, embedding=[1.0, 0.0], title="Drugi medij")
+    index.add(article_id=3, story_id=20, embedding=[1.0, 0.0], title="Vlada sprejela proračun za leto (VIDEO)")
+    index.add(article_id=4, story_id=20, embedding=[1.0, 0.0], title="Tretji medij o proračunu")
+
+    members = {
+        10: [
+            SimpleNamespace(
+                id=1,
+                url="https://24ur.com/a",
+                news_provider_key="24ur",
+                title="Vlada sprejela proračun za leto",
+                deck=None,
+                summary=None,
+                content=None,
+                embedding=[1.0, 0.0],
+                published_at=NOW,
+            ),
+            SimpleNamespace(
+                id=2,
+                url="https://delo.si/a",
+                news_provider_key="delo",
+                title="Drugi medij o proračunu",
+                deck=None,
+                summary=None,
+                content=None,
+                embedding=[1.0, 0.0],
+                published_at=NOW,
+            ),
+        ],
+        20: [
+            SimpleNamespace(
+                id=3,
+                url="https://24ur.com/a-video",
+                news_provider_key="24ur",
+                title="Vlada sprejela proračun za leto (VIDEO)",
+                deck=None,
+                summary=None,
+                content=None,
+                embedding=[1.0, 0.0],
+                published_at=NOW,
+            ),
+            SimpleNamespace(
+                id=4,
+                url="https://siol.net/a",
+                news_provider_key="siol",
+                title="Tretji medij o proračunu",
+                deck=None,
+                summary=None,
+                content=None,
+                embedding=[1.0, 0.0],
+                published_at=NOW,
+            ),
+        ],
+    }
+
+    uow = Mock()
+    loaded: list[int] = []
+
+    def load_members(story_id, window_since):
+        assert window_since == since
+        loaded.append(story_id)
+        return members[story_id]
+
+    uow.stories.iter_member_dedup.side_effect = load_members
+    monkeypatch.setattr(run_module, "same_story", lambda *_: True)
+    monkeypatch.setattr(run_module, "_refresh_summary", Mock())
+
+    run_module._merge_duplicates(
+        uow, index, {10: keep, 20: drop}, changed={20}, story_fingerprints=None, since=since
+    )
+
+    assert loaded == [10, 20]
+    uow.stories.merge.assert_called_once_with(drop, keep)
+    uow.stories.remove_memberships.assert_called_once_with([3])
+    assert index.size(10) == 3
+    assert index.size(20) == 0
+
+
+def test_assign_unassigned_keeps_one_provider_of_fingerprints(monkeypatch) -> None:
+    """Bodies are streamed and dedup fingerprints are not retained for every provider.
+
+    Packed fingerprints for one provider of this size are about 1–2 MB. Holding
+    every provider at once, or every raw body, climbs past the budget below.
+    """
+    import gc
+    import tracemalloc
+
+    providers = ["p0", "p1", "p2"]
+    per_provider = 40
+    words = 1500
+
+    def body(provider: str, index: int) -> str:
+        return " ".join(f"{provider}a{index}w{word}" for word in range(words))
+
+    def clustering_rows():
+        for provider_index, provider in enumerate(providers):
+            for index in range(per_provider):
+                yield AssignedArticle(
+                    article_id=provider_index * 1000 + index,
+                    story_id=1,
+                    embedding=[1.0, 0.0],
+                    title=f"title {provider} {index}",
+                    summary="summary",
+                    published_at=NOW,
+                    method=SEED,
+                    url=f"https://{provider}.example/{index}",
+                    news_provider_key=provider,
+                )
+
+    def dedup_rows(_since, provider):
+        provider_index = providers.index(provider)
+        for index in range(per_provider):
+            yield AssignedArticle(
+                article_id=provider_index * 1000 + index,
+                story_id=1,
+                embedding=[1.0, 0.0],
+                title=f"title {provider} {index}",
+                summary="summary",
+                published_at=NOW,
+                method=SEED,
+                url=f"https://{provider}.example/{index}",
+                news_provider_key=provider,
+                content=body(provider, index),
+            )
+
+    uow = Mock()
+    uow.stories.unassigned_provider_keys.return_value = providers
+    uow.stories.iter_assigned_for_clustering.side_effect = lambda _since: clustering_rows()
+    uow.stories.iter_assigned_for_dedup.side_effect = dedup_rows
+    uow.stories.iter_unassigned_for_dedup.return_value = []
+    uow.stories.iter_unassigned_for_clustering.return_value = []
+    uow.stories.get_by_ids.return_value = {}
+    uow.stories.latest_summaries.return_value = {}
+    monkeypatch.setattr(run_module, "_refresh_summary", Mock())
+    monkeypatch.setattr(run_module, "_merge_duplicates", Mock())
+
+    tracemalloc.start()
+    gc.collect()
+    tracemalloc.clear_traces()
+    before = tracemalloc.get_traced_memory()[0]
+    run_module._assign_unassigned(uow)
+    peak = tracemalloc.get_traced_memory()[1] - before
+    tracemalloc.stop()
+
+    # 3 providers × 40 articles × ~1500 shingles would be ~6 MB if every
+    # fingerprint stayed alive. One provider at a time stays under 3 MB.
+    assert peak < 3_000_000, peak

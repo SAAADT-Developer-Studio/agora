@@ -4,7 +4,8 @@ Separates concerns and provides clean abstractions for each entity.
 """
 
 from abc import ABC, abstractmethod  # in case we want to define the repository interface later
-from sqlalchemy import delete, exists, func, or_, select, text, update
+from collections.abc import Iterator
+from sqlalchemy import and_, delete, exists, func, or_, select, text, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import Session, selectinload, load_only
 from .schema import (
@@ -21,7 +22,12 @@ from .schema import (
     StorySummary,
 )
 from datetime import datetime
-from typing import NamedTuple, Sequence
+from typing import Callable, NamedTuple, Sequence
+
+# One page of article rows. Large enough for a keyset round trip, small enough
+# that article bodies or embedding lists from the page cannot approach the
+# clusterer's memory cap. Callers copy the fields they keep and drop the page.
+STREAM_BATCH = 100
 
 
 class RecentDedupArticle(NamedTuple):
@@ -34,6 +40,46 @@ class RecentDedupArticle(NamedTuple):
     content: str | None
     embedding: list[float]
     published_at: datetime
+
+
+def _keyset_after(published_col, id_col, after: tuple[datetime, int] | None):
+    if after is None:
+        return None
+    published_at, article_id = after
+    return or_(
+        published_col > published_at,
+        and_(published_col == published_at, id_col > article_id),
+    )
+
+
+def _iter_keyset(session: Session, build_page: Callable, cursor_of: Callable, batch_size: int):
+    """Yield rows of ``build_page(after)`` without holding more than one page.
+
+    ``after`` is ``None`` or ``(published_at, id)``. A short page ends the scan,
+    so the connection is not left on a server-side cursor while the caller
+    writes.
+    """
+    after = None
+    while True:
+        rows = session.execute(build_page(after).limit(batch_size)).tuples().all()
+        if not rows:
+            return
+        for row in rows:
+            yield row
+        if len(rows) < batch_size:
+            return
+        after = cursor_of(rows[-1])
+
+
+def _unassigned_filters(since: datetime, provider_key: str | None = None):
+    filters = [
+        Article.published_at > since,
+        ~exists(select(StoryArticle.id).where(StoryArticle.article_id == Article.id)),
+        ~exists(select(ArticleDuplicate.id).where(ArticleDuplicate.url == Article.url)),
+    ]
+    if provider_key is not None:
+        filters.append(Article.news_provider_key == provider_key)
+    return filters
 
 
 class ArticleRepository:
@@ -67,26 +113,41 @@ class ArticleRepository:
         self,
         since: datetime,
         provider_keys: Sequence[str] | None = None,
-    ) -> Sequence[RecentDedupArticle]:
-        """Load recent articles for same-provider deduplication."""
-        stmt = select(
-            Article.id,
-            Article.url,
-            Article.news_provider_key,
-            Article.title,
-            Article.deck,
-            Article.summary,
-            Article.content,
-            Article.embedding,
-            Article.published_at,
-        ).where(Article.published_at >= since)
-        if provider_keys is not None:
-            keys = list(provider_keys)
-            if not keys:
-                return []
-            stmt = stmt.where(Article.news_provider_key.in_(keys))
-        stmt = stmt.order_by(Article.published_at.asc(), Article.id.asc())
-        return [RecentDedupArticle(*row) for row in self.session.execute(stmt).tuples().all()]
+        *,
+        batch_size: int = STREAM_BATCH,
+    ) -> Iterator[RecentDedupArticle]:
+        """Stream recent articles for same-provider deduplication, one page at a time.
+
+        The scraper fingerprints each row and drops it. Materializing the whole
+        day of bodies beside the dedup index is what this paging avoids.
+        """
+        keys = list(provider_keys) if provider_keys is not None else None
+        if keys is not None and not keys:
+            return
+
+        def build_page(after):
+            stmt = select(
+                Article.id,
+                Article.url,
+                Article.news_provider_key,
+                Article.title,
+                Article.deck,
+                Article.summary,
+                Article.content,
+                Article.embedding,
+                Article.published_at,
+            ).where(Article.published_at >= since)
+            if keys is not None:
+                stmt = stmt.where(Article.news_provider_key.in_(keys))
+            extra = _keyset_after(Article.published_at, Article.id, after)
+            if extra is not None:
+                stmt = stmt.where(extra)
+            return stmt.order_by(Article.published_at.asc(), Article.id.asc())
+
+        for row in _iter_keyset(
+            self.session, build_page, lambda row: (row[8], row[0]), batch_size
+        ):
+            yield RecentDedupArticle(*row)
 
     def record_duplicates(self, duplicates: Sequence[ArticleDuplicate]) -> None:
         """Persist suppressed duplicate URLs, ignoring URLs already recorded."""
@@ -351,57 +412,241 @@ class StoryMemberText(NamedTuple):
     published_at: datetime
 
 
+class UnassignedArticle(NamedTuple):
+    id: int
+    url: str
+    news_provider_key: str
+    title: str
+    deck: str | None
+    summary: str | None
+    embedding: list[float]
+    published_at: datetime
+    content: str | None = None
+
+
 class StoryRepository:
     def __init__(self, session: Session):
         self.session = session
 
-    def get_assigned_since(self, since: datetime) -> Sequence[AssignedArticle]:
+    def unassigned_provider_keys(self, since: datetime) -> list[str]:
+        """Providers that still have an article to assign in the clustering window."""
         stmt = (
-            select(
+            select(Article.news_provider_key)
+            .where(*_unassigned_filters(since))
+            .distinct()
+            .order_by(Article.news_provider_key.asc())
+        )
+        return [key for key in self.session.scalars(stmt).all() if key]
+
+    def iter_assigned_for_clustering(
+        self, since: datetime, *, batch_size: int = STREAM_BATCH
+    ) -> Iterator[AssignedArticle]:
+        """Assigned articles for the neighbor index. Bodies are not selected."""
+
+        def build_page(after):
+            stmt = (
+                select(
+                    Article.id,
+                    StoryArticle.story_id,
+                    Article.embedding,
+                    Article.title,
+                    Article.summary,
+                    Article.published_at,
+                    StoryArticle.method,
+                )
+                .join(StoryArticle, StoryArticle.article_id == Article.id)
+                .where(Article.published_at > since)
+            )
+            extra = _keyset_after(Article.published_at, Article.id, after)
+            if extra is not None:
+                stmt = stmt.where(extra)
+            return stmt.order_by(Article.published_at.asc(), Article.id.asc())
+
+        for row in _iter_keyset(
+            self.session, build_page, lambda item: (item[5], item[0]), batch_size
+        ):
+            article_id, story_id, embedding, title, summary, published_at, method = row
+            yield AssignedArticle(
+                article_id=article_id,
+                story_id=story_id,
+                embedding=embedding,
+                title=title,
+                summary=summary,
+                published_at=published_at,
+                method=method,
+            )
+
+    def iter_assigned_for_dedup(
+        self, since: datetime, provider_key: str, *, batch_size: int = STREAM_BATCH
+    ) -> Iterator[AssignedArticle]:
+        """One provider's assigned articles, including bodies, for dedup fingerprints."""
+
+        def build_page(after):
+            stmt = (
+                select(
+                    Article.id,
+                    StoryArticle.story_id,
+                    Article.embedding,
+                    Article.title,
+                    Article.summary,
+                    Article.published_at,
+                    StoryArticle.method,
+                    Article.url,
+                    Article.news_provider_key,
+                    Article.deck,
+                    Article.content,
+                )
+                .join(StoryArticle, StoryArticle.article_id == Article.id)
+                .where(Article.published_at > since, Article.news_provider_key == provider_key)
+            )
+            extra = _keyset_after(Article.published_at, Article.id, after)
+            if extra is not None:
+                stmt = stmt.where(extra)
+            return stmt.order_by(Article.published_at.asc(), Article.id.asc())
+
+        for row in _iter_keyset(
+            self.session, build_page, lambda item: (item[5], item[0]), batch_size
+        ):
+            yield AssignedArticle(*row)
+
+    def iter_unassigned_for_dedup(
+        self, since: datetime, provider_key: str, *, batch_size: int = STREAM_BATCH
+    ) -> Iterator[UnassignedArticle]:
+        """One provider's unassigned articles, including bodies."""
+
+        def build_page(after):
+            stmt = select(
                 Article.id,
-                StoryArticle.story_id,
-                Article.embedding,
-                Article.title,
-                Article.summary,
-                Article.published_at,
-                StoryArticle.method,
                 Article.url,
                 Article.news_provider_key,
+                Article.title,
                 Article.deck,
+                Article.summary,
+                Article.embedding,
+                Article.published_at,
                 Article.content,
-            )
-            .join(StoryArticle, StoryArticle.article_id == Article.id)
-            .where(Article.published_at > since)
-            .order_by(Article.published_at.asc(), Article.id.asc())
-        )
-        return [AssignedArticle(*row) for row in self.session.execute(stmt).tuples().all()]
+            ).where(*_unassigned_filters(since, provider_key))
+            extra = _keyset_after(Article.published_at, Article.id, after)
+            if extra is not None:
+                stmt = stmt.where(extra)
+            return stmt.order_by(Article.published_at.asc(), Article.id.asc())
 
-    def get_unassigned_since(self, since: datetime, limit: int = 3000) -> Sequence[Article]:
-        return self.session.scalars(
-            select(Article)
-            .where(Article.published_at > since)
-            .where(~exists(select(StoryArticle.id).where(StoryArticle.article_id == Article.id)))
-            .where(
-                ~exists(
-                    select(ArticleDuplicate.id).where(ArticleDuplicate.url == Article.url)
-                )
+        for row in _iter_keyset(
+            self.session, build_page, lambda item: (item[7], item[0]), batch_size
+        ):
+            (
+                article_id,
+                url,
+                provider,
+                title,
+                deck,
+                summary,
+                embedding,
+                published_at,
+                content,
+            ) = row
+            yield UnassignedArticle(
+                id=article_id,
+                url=url,
+                news_provider_key=provider,
+                title=title,
+                deck=deck,
+                summary=summary,
+                embedding=embedding,
+                published_at=published_at,
+                content=content,
             )
-            .order_by(Article.published_at.asc(), Article.id.asc())
-            .options(
-                load_only(
+
+    def iter_unassigned_for_clustering(
+        self, since: datetime, *, batch_size: int = STREAM_BATCH
+    ) -> Iterator[UnassignedArticle]:
+        """Unassigned articles for story assignment. Bodies are not selected."""
+
+        def build_page(after):
+            stmt = select(
+                Article.id,
+                Article.url,
+                Article.news_provider_key,
+                Article.title,
+                Article.deck,
+                Article.summary,
+                Article.embedding,
+                Article.published_at,
+            ).where(*_unassigned_filters(since))
+            extra = _keyset_after(Article.published_at, Article.id, after)
+            if extra is not None:
+                stmt = stmt.where(extra)
+            return stmt.order_by(Article.published_at.asc(), Article.id.asc())
+
+        for row in _iter_keyset(
+            self.session, build_page, lambda item: (item[7], item[0]), batch_size
+        ):
+            article_id, url, provider, title, deck, summary, embedding, published_at = row
+            yield UnassignedArticle(
+                id=article_id,
+                url=url,
+                news_provider_key=provider,
+                title=title,
+                deck=deck,
+                summary=summary,
+                embedding=embedding,
+                published_at=published_at,
+            )
+
+    def iter_member_dedup(
+        self, story_id: int, since: datetime, *, batch_size: int = STREAM_BATCH
+    ) -> Iterator[UnassignedArticle]:
+        """Members of one story inside the clustering window, including bodies.
+
+        Used when two stories merge, so only that pair's bodies are loaded.
+        """
+
+        def build_page(after):
+            stmt = (
+                select(
                     Article.id,
                     Article.url,
                     Article.news_provider_key,
                     Article.title,
                     Article.deck,
                     Article.summary,
-                    Article.content,
                     Article.embedding,
                     Article.published_at,
+                    Article.content,
                 )
+                .join(StoryArticle, StoryArticle.article_id == Article.id)
+                .where(StoryArticle.story_id == story_id, Article.published_at > since)
             )
-            .limit(limit)
-        ).all()
+            extra = _keyset_after(Article.published_at, Article.id, after)
+            if extra is not None:
+                stmt = stmt.where(extra)
+            return stmt.order_by(Article.published_at.asc(), Article.id.asc())
+
+        for row in _iter_keyset(
+            self.session, build_page, lambda item: (item[7], item[0]), batch_size
+        ):
+            (
+                article_id,
+                url,
+                provider,
+                title,
+                deck,
+                summary,
+                embedding,
+                published_at,
+                content,
+            ) = row
+            yield UnassignedArticle(
+                id=article_id,
+                url=url,
+                news_provider_key=provider,
+                title=title,
+                deck=deck,
+                summary=summary,
+                embedding=embedding,
+                published_at=published_at,
+                content=content,
+            )
 
     def remove_memberships(self, article_ids: Sequence[int]) -> None:
         """Delete story memberships for suppressed duplicate articles."""
